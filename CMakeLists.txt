@@ -6,7 +6,7 @@ endif()
 
 project(
     CDFCI
-    VERSION 1.0.2
+    VERSION 1.1.0
     DESCRIPTION "Coordinate Descent Full Configuration Interaction"
     LANGUAGES CXX
 )
@@ -17,6 +17,7 @@ include(FetchContent)
 include(GNUInstallDirs)
 
 option(CDFCI_ENABLE_OPENMP "Build OpenMP-enabled executables when OpenMP is available" ON)
+option(CDFCI_ENABLE_MPI "Build MPI-enabled CDFCI executables" OFF)
 option(CDFCI_BUILD_PYTHON "Build the optional Python extension module" OFF)
 set(CDFCI_ARCH_FLAGS "" CACHE STRING "Additional architecture-specific compiler flags")
 
@@ -112,7 +113,24 @@ cdfci_add_executable(xcdfci src/xcdfci.cpp)
 cdfci_add_openmp_executable(cdfci_omp src/main.cpp)
 cdfci_add_openmp_executable(xcdfci_omp src/xcdfci.cpp)
 
+if(CDFCI_ENABLE_MPI)
+    find_package(MPI REQUIRED COMPONENTS CXX)
+    cdfci_add_executable(cdfci_mpi src/main.cpp)
+    target_compile_definitions(cdfci_mpi PRIVATE CDFCI_ENABLE_MPI)
+    target_link_libraries(cdfci_mpi PRIVATE MPI::MPI_CXX)
+    if(CDFCI_HAVE_OPENMP)
+        target_link_libraries(cdfci_mpi PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+
+    cdfci_add_executable(cdfci_mpi_serial src/main.cpp)
+    target_compile_definitions(cdfci_mpi_serial PRIVATE CDFCI_ENABLE_MPI)
+    target_link_libraries(cdfci_mpi_serial PRIVATE MPI::MPI_CXX)
+endif()
+
 set(CDFCI_INSTALL_TARGETS cdfci cdfci_tools optorbfci xcdfci)
+if(CDFCI_ENABLE_MPI)
+    list(APPEND CDFCI_INSTALL_TARGETS cdfci_mpi cdfci_mpi_serial)
+endif()
 if(CDFCI_HAVE_OPENMP)
     list(APPEND CDFCI_INSTALL_TARGETS cdfci_omp xcdfci_omp)
 endif()
@@ -187,6 +205,56 @@ if(BUILD_TESTING)
     if(CDFCI_HAVE_OPENMP)
         cdfci_add_openmp_executable(cdfci_test_omp test/test_system.cpp)
         cdfci_add_regression_tests(cdfci_test_omp openmp "OMP_NUM_THREADS=2")
+    endif()
+
+    if(CDFCI_ENABLE_MPI)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        set(CDFCI_MPI_TEST_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/test/mpi_regression.py")
+        set(CDFCI_MPI_TEST_INPUT
+            "${CMAKE_CURRENT_SOURCE_DIR}/regression_tests/h2o/sto3g_psi4/input.json")
+        set(CDFCI_MPI_TEST_LAUNCHER_ARGS "")
+        foreach(flag IN LISTS MPIEXEC_PREFLAGS)
+            list(APPEND CDFCI_MPI_TEST_LAUNCHER_ARGS "--launcher-arg=${flag}")
+        endforeach()
+
+        function(cdfci_add_mpi_regression_test name target ranks coordinates)
+            add_test(
+                NAME "cdfci.mpi.${name}"
+                COMMAND "${Python3_EXECUTABLE}" "${CDFCI_MPI_TEST_SCRIPT}"
+                    --mpi-executable "$<TARGET_FILE:${target}>"
+                    --mpi-launcher "${MPIEXEC_EXECUTABLE}"
+                    "--numproc-flag=${MPIEXEC_NUMPROC_FLAG}"
+                    ${CDFCI_MPI_TEST_LAUNCHER_ARGS}
+                    --input "${CDFCI_MPI_TEST_INPUT}"
+                    --temp-root "${CMAKE_BINARY_DIR}"
+                    --ranks "${ranks}"
+                    --coordinates "${coordinates}"
+                    ${ARGN}
+            )
+            set_tests_properties("cdfci.mpi.${name}" PROPERTIES
+                LABELS mpi
+                PROCESSORS "${ranks}"
+                RUN_SERIAL TRUE
+                TIMEOUT 100)
+        endfunction()
+
+        cdfci_add_mpi_regression_test(single_rank cdfci_mpi_serial 1 1
+            --serial-executable "$<TARGET_FILE:cdfci>" --compare-serial --tolerance 1e-10)
+        # Short fixed-iteration energies from H2O/STO-3G on the MPI baseline.
+        # The tolerance allows small differences between MPI implementations.
+        cdfci_add_mpi_regression_test(two_rank_scalar cdfci_mpi_serial 2 1
+            --expected-energy -75.714718155754 --tolerance 1e-5)
+        cdfci_add_mpi_regression_test(two_rank_block cdfci_mpi_serial 2 4
+            --expected-energy -75.715982300658 --tolerance 1e-5)
+        cdfci_add_mpi_regression_test(four_rank_block cdfci_mpi_serial 4 4
+            --expected-energy -75.715982300658 --tolerance 1e-5)
+        if(CDFCI_HAVE_OPENMP)
+            cdfci_add_mpi_regression_test(two_rank_hybrid cdfci_mpi 2 4 --threads 2
+                --expected-energy -75.715982300658 --tolerance 1e-5)
+            set_tests_properties(cdfci.mpi.two_rank_hybrid PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+        cdfci_add_mpi_regression_test(invalid_block_size cdfci_mpi_serial 2 0
+            --expect-error "num_coordinates should be at least 1")
     endif()
 endif()
 

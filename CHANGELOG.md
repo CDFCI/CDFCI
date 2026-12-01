@@ -5,45 +5,33 @@ This project follows [Semantic Versioning](https://semver.org/) and Git Flow bra
 
 ---
 
-## \[v0.9.0-pre] - 2025-09-22
-
-### Highlights
-
-* First feature-complete implementation of CDFCI and its variants (OptOrbFCI, xCDFCI, mCDFCI)
-* Provides reproducible workflows, regression tests, and CI integration.
-* Pre-release version intended for collaborator testing and feedback.
+## [v1.1.0] - 2026-12-01
 
 ### Added
 
-* Solvers:
-    * `cdfci` (single-threaded) and `cdfci_omp` (OpenMP parallel)
-    * `optorbfci` (single-threaded)
-    * `xcdfci` (single-threaded)
-* Auxiliary executable: `cdfci_tools`
-* JSON-based configuration interface
-* Regression test framework and example systems
-* Reproducibility scripts for benchmark datasets
-* GitHub Actions workflow for CI testing
-* CONTRIBUTING and DEVELOPING guides
+* Added an optional MPI version of CDFCI that supports single-coordinate and block updates. When OpenMP is available, each MPI process can also use multiple threads.
+* MPI regression coverage for single-rank fallback, multi-rank scalar and block
+  updates, hybrid execution, and invalid configuration handling.
+* CMake and CI support for opt-in MPI builds and tests.
 
 ### Changed
 
-* Project restructured with dedicated  `examples`, `regression_tests` and `papers` directories
-* New `README` and `README_zh` with algorithm overview and usage guide
-* Legacy `develop/xxx` branches migrated to `feature/xxx`
+* Shared coordinate update and convergence interface between serial and MPI solvers.
+* Project and executable version set to 1.1.0.
 
-### License
+### Validation
 
-* BSD 3-Clause License
+* All 18 serial/OpenMP and 6 MPI CTest cases passed. MPI cases ran under
+  Slurm and the ranks could communicate normally.
+* Two-node CDFCI regression passed with MPICH 4.2.0 and OpenMPI 5.0.6.
+* The MPICH solver produced matching energies at two, three, and four nodes for
+  a fixed-iteration H2O/cc-pVDZ case.
 
 ### Limitations
 
-* Convergence depends strongly on the choice of initial state
-* Python interface not yet available
+* MPI is disabled by default and is built from source against the target cluster's MPI implementation. Standard release binaries omit MPI targets.
+* MPI solver does not support excited states, perturbation or RDM calculation, or wavefunction load/save.
 
-### Missing Features
-
-* Python interface
 ---
 
 ## [v1.0.0] - 2026-04-29
@@ -96,3 +84,45 @@ The following feature-complete foundations from `v0.9.0-pre` remain part of `v1.
 ### License
 
 * BSD 3-Clause License
+
+---
+
+## [v0.9.0-pre] - 2025-09-22
+
+### Highlights
+
+* First feature-complete implementation of CDFCI and its variants (OptOrbFCI, xCDFCI, mCDFCI)
+* Provides reproducible workflows, regression tests, and CI integration.
+* Pre-release version intended for collaborator testing and feedback.
+
+### Added
+
+* Solvers:
+    * `cdfci` (single-threaded) and `cdfci_omp` (OpenMP parallel)
+    * `optorbfci` (single-threaded)
+    * `xcdfci` (single-threaded)
+* Auxiliary executable: `cdfci_tools`
+* JSON-based configuration interface
+* Regression test framework and example systems
+* Reproducibility scripts for benchmark datasets
+* GitHub Actions workflow for CI testing
+* CONTRIBUTING and DEVELOPING guides
+
+### Changed
+
+* Project restructured with dedicated  `examples`, `regression_tests` and `papers` directories
+* New `README` and `README_zh` with algorithm overview and usage guide
+* Legacy `develop/xxx` branches migrated to `feature/xxx`
+
+### License
+
+* BSD 3-Clause License
+
+### Limitations
+
+* Convergence depends strongly on the choice of initial state
+* Python interface not yet available
+
+### Missing Features
+
+* Python interface
