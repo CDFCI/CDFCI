@@ -121,10 +121,22 @@ public:
 
     /* Other member functions */
     size_t size_x() const { return size_[0]; }
-    void update_size_x(size_t n) { size_[0] += n; }
+    void update_size_x(size_t n)
+    {
+#ifdef _OPENMP
+#pragma omp atomic update
+#endif
+        size_[0] += n;
+    }
 
     size_t size_z() const { return size_[1]; }
-    void update_size_z(size_t n) { size_[1] += n; }
+    void update_size_z(size_t n)
+    {
+#ifdef _OPENMP
+#pragma omp atomic update
+#endif
+        size_[1] += n;
+    }
 
     size_t size() const { return data_.size(); }
 
@@ -360,6 +372,67 @@ public:
 
     NumericalType max_load_factor() const { return max_load_factor_; }
 
+private:
+    struct XUpdate {
+        mapped_type old = {};
+        int size_delta = 0;
+    };
+
+    XUpdate add_x_entry(key_type &det, data_type dx)
+    {
+        mapped_type val_new = {};
+        add_assign_first_half(val_new, dx);
+        XUpdate result;
+        result.size_delta = !is_zero_on_first_half(val_new);
+        auto update_functor = [dx, &result](mapped_type &val) {
+            result.old = val;
+            const bool old_nonzero = !is_zero_on_first_half(val);
+            add_assign_first_half(val, dx);
+            result.size_delta = static_cast<int>(!is_zero_on_first_half(val)) - old_nonzero;
+            return false;
+        };
+        upsert(data_, det, update_functor, val_new);
+        return result;
+    }
+
+    struct ZUpdate {
+        data_type x = {};
+        int size_delta = 0;
+    };
+
+    ZUpdate add_z_entry(key_type &det, data_type dz)
+    {
+        mapped_type val_new = {};
+        add_assign_second_half(val_new, dz);
+        ZUpdate result;
+        result.size_delta = !is_zero_on_second_half(val_new);
+        auto update_functor = [dz, &result](mapped_type &val) {
+            result.x = slice_first_half(val);
+            const bool old_nonzero = !is_zero_on_second_half(val);
+            add_assign_second_half(val, dz);
+            result.size_delta = static_cast<int>(!is_zero_on_second_half(val)) - old_nonzero;
+            return false;
+        };
+        upsert(data_, det, update_functor, val_new);
+        return result;
+    }
+
+    mapped_type set_z_entry(key_type &det, data_type new_z)
+    {
+        mapped_type old_value = {};
+        mapped_type val_new = {};
+        assign_second_half(val_new, new_z);
+        auto update_functor = [new_z, &old_value](mapped_type &val) {
+            old_value = val;
+            assign_second_half(val, new_z);
+            return false;
+        };
+        upsert(data_, det, update_functor, val_new);
+        return old_value;
+    }
+
+public:
+
     void reserve_capacity(size_t capacity = 16, NumericalType max_load_factor = 0.79)
     {
         data_.reserve(capacity);
@@ -367,21 +440,85 @@ public:
         max_load_factor_ = max_load_factor;
     }
 
+    mapped_type local_get_value_or_zero(const key_type &det) const
+    {
+        mapped_type value = {};
+        auto found = data_.find_val(det);
+        if (found)
+            value = *found;
+        return value;
+    }
+
+    void local_add_x(key_type &det, data_type dx)
+    {
+        XUpdate result = add_x_entry(det, dx);
+#ifdef _OPENMP
+#pragma omp atomic update
+#endif
+        size_[0] += result.size_delta;
+    }
+
+    void local_add_z(key_type &det, data_type dz)
+    {
+        local_add_z_and_get_x(det, dz);
+    }
+
+    // A local hash-table transaction: read immutable x and add dz under the
+    // same key lookup/lock. The caller decides whether an absent key is kept.
+    data_type local_add_z_and_get_x(key_type &det, data_type dz)
+    {
+        ZUpdate result = add_z_entry(det, dz);
+#ifdef _OPENMP
+#pragma omp atomic update
+#endif
+        size_[1] += result.size_delta;
+        return result.x;
+    }
+
+    // Add dz to z[det] and return the change in the number of nonzero z entries
+    // (+1, 0, or -1). The batch caller sums these changes before updating size_z.
+    int local_add_z_and_get_size_delta(key_type &det, data_type dz)
+    {
+        return add_z_entry(det, dz).size_delta;
+    }
+
+    void local_commit_z_count_delta(long long delta)
+    {
+        // Apply the batch's total after all parallel z updates finish.
+        if (delta >= 0)
+            size_[1] += static_cast<size_t>(delta);
+        else
+            size_[1] -= static_cast<size_t>(-delta);
+    }
+
+    void local_set_z(key_type &det, data_type new_z)
+    {
+        mapped_type old_value = set_z_entry(det, new_z);
+        bool old_has_z = !is_zero_on_second_half(old_value);
+        mapped_type new_value = {};
+        assign_second_half(new_value, new_z);
+        bool new_has_z = !is_zero_on_second_half(new_value);
+        if (!old_has_z && new_has_z)
+            this->update_size_z(1);
+        else if (old_has_z && !new_has_z)
+            --size_[1];
+    }
+
+    void set_global_scalars(data_matrix_type xx,
+                            data_matrix_type xz,
+                            ScaleFactorType scale)
+    {
+        this->set_xx(xx);
+        this->set_xz(xz);
+        this->set_scale(scale);
+        this->compute_variational_energy();
+    }
+
     /* Update x or z */
     void update_x(key_type &det, data_type dx)
     {
-        mapped_type vec_xz = {};
-        mapped_type val_new = {};
-        add_assign_first_half(val_new, dx);
-        int new_element = 1;
-        auto update_functor = [dx, &vec_xz, &new_element](mapped_type &val) {
-            new_element = is_zero_on_first_half(val);
-            vec_xz = val;
-            add_assign_first_half(val, dx); // x += dx
-            return false; // no deletion
-        };
-        // insert val_new or update vec_xz
-        upsert(data_, det, update_functor, val_new);
+        mapped_type vec_xz = add_x_entry(det, dx).old;
+        int new_element = is_zero_on_first_half(vec_xz);
 
         // Update xx, xz and size
         // (x + dx)'*(x + dx) = x'*x + dx'*x + x'*dx +  dx'*dx
@@ -609,15 +746,7 @@ public:
 
     void reinsert_new_z(key_type &det, data_type new_z)
     {
-        mapped_type vec_xz = {};
-        mapped_type val_new = {};
-        add_assign_second_half(val_new, new_z);
-        auto update_functor = [new_z, &vec_xz](mapped_type &val) {
-            vec_xz = val;
-            assign_second_half(val, new_z);
-            return false;
-        };
-        upsert(data_, det, update_functor, val_new);
+        mapped_type vec_xz = set_z_entry(det, new_z);
 
         // Update xz
         // x*(z+dz) = xz + x*dz

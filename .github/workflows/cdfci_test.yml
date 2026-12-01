@@ -39,6 +39,20 @@ jobs:
           cmake --build build --parallel 2
           ctest --test-dir build --output-on-failure
 
+  mpi-regression-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MPI
+        run: |
+          sudo apt update
+          sudo apt install -y libopenmpi-dev openmpi-bin
+      - name: Build and test MPI solver
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCDFCI_ENABLE_MPI=ON -DMPIEXEC_PREFLAGS=--oversubscribe
+          cmake --build build --target cdfci cdfci_mpi cdfci_mpi_serial --parallel 2
+          ctest --test-dir build -L mpi --output-on-failure
+
   macos-arm64-test:
     runs-on: macos-15
     steps:

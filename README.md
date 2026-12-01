@@ -18,6 +18,7 @@ Key features:
 * Adaptive compression via `z_threshold`
 * Deterministic and memory-aware wavefunction storage
 * Optional support for OpenMP (multi-threaded)
+* Optional MPI solver for multi-node calculations
 
 ---
 
@@ -26,7 +27,7 @@ Key features:
 The primary paper for this software package is:
 
 * **CDFCI Software Paper**
-  Y. Zhang, Z. Wang, J. Lu, Y. Li, [*arXiv:2605.04483*, 2026](https://arxiv.org/abs/2605.04483)
+  Y. Zhang, Z. Wang, J. Lu, Y. Li, [*ACM Transactions on Mathematical Software*, 2026](https://doi.org/10.1145/3862630)
 
 Algorithm-specific papers:
 
@@ -78,6 +79,7 @@ You can build a specific executable with, for example,
 `cmake --build build --target cdfci`. The main configuration options are:
 
 * `CDFCI_ENABLE_OPENMP=ON|OFF`: build OpenMP variants when available (default `ON`)
+* `CDFCI_ENABLE_MPI=ON|OFF`: build MPI variants when MPI is available (default `OFF`)
 * `CDFCI_BUILD_PYTHON=ON|OFF`: build the `_cdfci` Python extension (default `OFF`)
 * `BUILD_TESTING=ON|OFF`: build regression-test executables (default `ON`)
 * `CDFCI_ARCH_FLAGS="..."`: add optional architecture-specific compiler flags
@@ -92,6 +94,51 @@ and CI-tested build path.
 * CMake 3.20 or newer
 * [Eigen3](https://eigen.tuxfamily.org) (fetched automatically if unavailable)
 * OpenMP (optional)
+* MPI implementation with a C++ compiler wrapper (optional, for MPI builds)
+
+---
+
+### MPI build and run
+
+Build the MPI targets with the same MPI implementation used to launch them:
+
+```bash
+cmake -S . -B build-mpi -DCMAKE_BUILD_TYPE=Release -DCDFCI_ENABLE_MPI=ON
+cmake --build build-mpi --target cdfci_mpi_serial cdfci_mpi --parallel
+mpirun -n 2 build-mpi/bin/cdfci_mpi_serial /path/to/input.json
+```
+
+Set `solver.type` to `mpi_cdfci` and provide `solver.mpi_cdfci` options, for
+example `num_iterations`, `report_interval`, and `num_coordinates`. The
+`cdfci_mpi_serial` target uses one CPU thread per rank; `cdfci_mpi` also enables
+OpenMP when available. A one-rank `mpi_cdfci` run uses the serial/OpenMP solver
+path. MPI builds require a matching launcher and runtime library on every
+node. The standard release binary package is built without MPI; MPI users
+should build from source against their cluster's MPI implementation.
+
+An MPI input uses the same Hamiltonian format as a serial input:
+
+```json
+{
+  "hamiltonian": {
+    "type": "molecule",
+    "molecule": {"fcidump_path": "/path/to/FCIDUMP", "threshold": 0.0}
+  },
+  "solver": {
+    "type": "mpi_cdfci",
+    "mpi_cdfci": {
+      "num_iterations": 2000,
+      "report_interval": 2000,
+      "num_coordinates": 4,
+      "z_threshold": 0.0
+    }
+  }
+}
+```
+
+MPI regression tests can be run with
+`ctest --test-dir build-mpi -L mpi --output-on-failure`.
+
 ---
 
 ## 📥 Input Format (JSON)

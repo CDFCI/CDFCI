@@ -19,14 +19,17 @@
 
 #include "config.h"
 #include "vecmath.h"
+#include <algorithm>
 #include <memory>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <queue>
 #include <unordered_set>
 #include <string>
 #include <stdexcept>
 #include <cassert>
+#include <vector>
 
 /* Coordinate Pick functors*/
 /* Mapping from WaveFunctionFragment to WaveFunctionFragment*/
@@ -36,11 +39,171 @@ class CoordinatePick
     using wff_type = typename W::wff_type;
 
 public:
+    using key_type = typename W::key_type;
+    using mapped_type = typename W::mapped_type;
+    struct ScoredCandidate {
+        key_type det;
+        mapped_type value;
+        NumericalType score;
+    };
+
     static std::unique_ptr<CoordinatePick<W>>
     init(const std::string strategy);
 
     virtual wff_type
-    operator()(const W &vec_xz, wff_type &det_list, size_t num_coordinates = 1) const = 0;
+    operator()(const W &vec_xz, wff_type &det_list,
+               size_t num_coordinates = 1, int threads = 1) const = 0;
+
+    // Prepare the global gradient coefficient once, then score each candidate.
+    // Distributed selection uses this strategy for scoring on every rank.
+    virtual typename W::data_matrix_type gradient_weight(const W &vec_xz) const = 0;
+    virtual NumericalType score(const typename W::mapped_type &value,
+                                const typename W::data_matrix_type &weight) const = 0;
+
+    // Both serial and MPI selection use these stages: deduplicate keys, read
+    // current values, select a top block per thread, then merge the blocks.
+    // A null value means that the caller does not own that key.
+    static std::vector<key_type> deduplicate_keys(const std::vector<key_type> &keys)
+    {
+        std::unordered_set<key_type, typename W::hasher,
+                           typename W::key_equal> seen;
+        seen.reserve(keys.size());
+        std::vector<key_type> unique;
+        unique.reserve(keys.size());
+        for (const auto &key : keys)
+            if (seen.insert(key).second)
+                unique.push_back(key);
+        return unique;
+    }
+
+    static bool key_less(const key_type &lhs, const key_type &rhs)
+    {
+        for (int i = 0; i < key_type::size; ++i)
+        {
+            if (lhs.repr[i] < rhs.repr[i]) return true;
+            if (rhs.repr[i] < lhs.repr[i]) return false;
+        }
+        return false;
+    }
+
+    template <typename ValueAt>
+    std::optional<ScoredCandidate> read_current_candidate(
+        const key_type &key, const typename W::data_matrix_type &weight,
+        ValueAt value_at) const
+    {
+        std::optional<mapped_type> value = value_at(key);
+        if (!value)
+            return std::nullopt;
+        return ScoredCandidate{key, *value, score(*value, weight)};
+    }
+
+    template <typename ValueAt, typename Better>
+    std::vector<ScoredCandidate> select_chunk_top(
+        const std::vector<key_type> &keys, size_t begin, size_t end,
+        size_t count, const typename W::data_matrix_type &weight,
+        ValueAt value_at, Better better) const
+    {
+        using Heap = std::priority_queue<ScoredCandidate,
+                                         std::vector<ScoredCandidate>, Better>;
+        Heap heap(better);
+        for (size_t i = begin; i < end; ++i)
+        {
+            auto candidate = read_current_candidate(keys[i], weight, value_at);
+            if (!candidate)
+                continue;
+            if (heap.size() < count)
+                heap.push(std::move(*candidate));
+            else if (better(*candidate, heap.top()))
+            {
+                heap.pop();
+                heap.push(std::move(*candidate));
+            }
+        }
+        std::vector<ScoredCandidate> result;
+        result.reserve(heap.size());
+        while (!heap.empty())
+        {
+            result.push_back(heap.top());
+            heap.pop();
+        }
+        return result;
+    }
+
+    template <typename Better>
+    static std::vector<ScoredCandidate> merge_top(
+        std::vector<std::vector<ScoredCandidate>> &parts,
+        size_t count, Better better)
+    {
+        std::vector<ScoredCandidate> result;
+        for (auto &part : parts)
+            result.insert(result.end(), part.begin(), part.end());
+        if (result.size() > count)
+        {
+            std::nth_element(result.begin(), result.begin() + count,
+                             result.end(), better);
+            result.resize(count);
+        }
+        std::sort(result.begin(), result.end(), better);
+        return result;
+    }
+
+    template <typename ValueAt, typename KeyLess>
+    std::vector<ScoredCandidate> select_top(
+        const W &vec_xz, const std::vector<key_type> &keys, size_t count,
+        ValueAt value_at, KeyLess key_less, int threads = 1) const
+    {
+        if (count == 0 || keys.empty())
+            return {};
+
+        const auto unique = deduplicate_keys(keys);
+        const auto weight = gradient_weight(vec_xz);
+        auto better = [&](const ScoredCandidate &lhs, const ScoredCandidate &rhs) {
+            if (lhs.score != rhs.score)
+                return lhs.score > rhs.score;
+            return key_less(rhs.det, lhs.det);
+        };
+        std::vector<std::vector<ScoredCandidate>> parts;
+#ifdef _OPENMP
+        if (threads > 1)
+        {
+            parts.resize(static_cast<size_t>(threads));
+            const long long n = static_cast<long long>(unique.size());
+#pragma omp parallel num_threads(threads)
+            {
+                const int tid = omp_get_thread_num();
+                const int workers = omp_get_num_threads();
+                const size_t begin = static_cast<size_t>(n * tid / workers);
+                const size_t end = static_cast<size_t>(n * (tid + 1) / workers);
+                parts[static_cast<size_t>(tid)] = select_chunk_top(
+                    unique, begin, end, count, weight, value_at, better);
+            }
+        }
+        else
+#endif
+        {
+            parts.push_back(select_chunk_top(
+                unique, 0, unique.size(), count, weight, value_at, better));
+        }
+        return merge_top(parts, count, better);
+    }
+
+    wff_type select_fragment(const W &vec_xz, const wff_type &det_list,
+                             size_t count, int threads) const
+    {
+        std::vector<key_type> keys;
+        keys.reserve(det_list.size());
+        for (const auto &det : det_list)
+            keys.push_back(det.first);
+        auto value_at = [&](const key_type &det) -> std::optional<mapped_type> {
+            return vec_xz.local_get_value_or_zero(det);
+        };
+        auto selected = select_top(
+            vec_xz, keys, count, value_at, key_less, threads);
+        wff_type result;
+        for (const auto &candidate : selected)
+            result.push_back(candidate.det, candidate.value);
+        return result;
+    }
 
     virtual ~CoordinatePick() {}
 };
@@ -59,40 +222,35 @@ class CoordinatePickGcdGrad : public CoordinatePick<W>
 public:
     ~CoordinatePickGcdGrad(){};
 
-    /** Straightforward implementation of N choose 1. */
-    wff_type
-    operator()(const W &vec_xz, wff_type &det_list, size_t num_coordinates = 1) const
+    data_matrix_type gradient_weight(const W &vec_xz) const override
     {
-        wff_type   result;
-        value_type max_det;
-        // Warning: assume det_list is non-empty.
-        NumericalType abs_grad, max_abs_grad = 0;
-        data_matrix_type xx = vec_xz.get_xx_double();
-        for (const auto &det : det_list)
-        {
-            data_type x = vecmath::slice_first_half(det.second);
-            data_type z = vecmath::slice_second_half(det.second);
-            // data_type g = vec_xz.get_grad(x, z);
-            data_type g = {};
-            if constexpr (W::NSTATES_val == 1) {
-                g = (x * xx + z);
-            } else {
-                for (int i = 0; i < W::NSTATES_val; ++i) {
-                    g[i] = z[i];
-                    for (int k = 0; k < W::NSTATES_val; ++k)
-                        g[i] += x[k] * xx[k + i * W::NSTATES_val];
-                }
-            }
+        return vec_xz.get_xx_double();
+    }
 
-            abs_grad = vecmath::two_norm(g);
-            if (abs_grad >= max_abs_grad)
-            {
-                max_abs_grad = abs_grad;
-                max_det      = det;
+    NumericalType score(const typename W::mapped_type &value,
+                        const data_matrix_type &xx) const override
+    {
+        data_type x = vecmath::slice_first_half(value);
+        data_type z = vecmath::slice_second_half(value);
+        data_type g = {};
+        if constexpr (W::NSTATES_val == 1) {
+            g = x * xx + z;
+        } else {
+            for (int i = 0; i < W::NSTATES_val; ++i) {
+                g[i] = z[i];
+                for (int k = 0; k < W::NSTATES_val; ++k)
+                    g[i] += x[k] * xx[k + i * W::NSTATES_val];
             }
         }
-        result.push_back(max_det.first, max_det.second);
-        return result;
+        return vecmath::two_norm(g);
+    }
+
+    /** Select the largest current gradient. */
+    wff_type
+    operator()(const W &vec_xz, wff_type &det_list,
+               size_t num_coordinates = 1, int threads = 1) const override
+    {
+        return this->select_fragment(vec_xz, det_list, 1, threads);
     }
 };
 
@@ -100,6 +258,7 @@ template<typename W, typename = std::enable_if_t<W::NSTATES_val == 1>>
 class CoordinatePickBlockGcdGrad : public CoordinatePick<W>
 {
     using wff_type   = typename W::wff_type;
+    using data_matrix_type = typename W::data_matrix_type;
     using key_type   = typename wff_type::key_type;
     using value_type = typename wff_type::value_type;
     using hasher     = typename W::hasher;
@@ -108,190 +267,26 @@ class CoordinatePickBlockGcdGrad : public CoordinatePick<W>
 public:
     ~CoordinatePickBlockGcdGrad(){};
 
-    /** Implementation of N choose M using Min Heap + remove duplicates, single-threaded */
-    wff_type
-    operator()(const W &vec_xz, wff_type &det_list, size_t num_coordinates = 1) const
+    data_matrix_type gradient_weight(const W &vec_xz) const override
     {
-        if (num_coordinates > det_list.size())
-            num_coordinates = det_list.size();
-
-        // storing the smallest value on the top
-        using HeapElement             = std::pair<NumericalType, value_type>;
-        const auto compareHeapElement = [](const HeapElement &lhs, const HeapElement &rhs)
-        {
-            return lhs.first > rhs.first;
-        };
-        std::priority_queue<HeapElement, std::vector<HeapElement>, decltype(compareHeapElement)> min_heap(compareHeapElement);
-
-        // maintaining a set of existing determinants in the heap
-        std::unordered_set<key_type, hasher, key_equal> existing_det;
-
-        NumericalType w = vec_xz.get_xx() * vec_xz.get_scale() * vec_xz.get_scale();
-
-        for (auto &det : det_list)
-        {
-            auto          x        = det.second[0];
-            auto          z        = det.second[1];
-            NumericalType abs_grad = fabs(x * w + z);
-            // early stop
-            if ((min_heap.size() >= num_coordinates) && (min_heap.top().first > abs_grad))
-                continue;
-
-            if (existing_det.find(det.first) != existing_det.end())
-                continue;
-
-            // fetch the correct z
-            z             = vec_xz.get_z(det.first);
-            det.second[1] = z;
-            abs_grad      = fabs(x * w + z);
-
-            if (min_heap.size() < num_coordinates)
-            {
-                existing_det.insert(det.first);
-                min_heap.emplace(abs_grad, det);
-            }
-            else if (min_heap.top().first < abs_grad)
-            {
-                existing_det.erase(min_heap.top().second.first);
-                min_heap.pop();
-                existing_det.insert(det.first);
-                min_heap.emplace(abs_grad, det);
-            }
-        }
-
-        assert(min_heap.size() == existing_det.size());
-
-        // return result
-        wff_type result;
-        while (!min_heap.empty())
-        {
-            result.push_back(min_heap.top().second);
-            min_heap.pop();
-        }
-
-        return result;
+        return vec_xz.get_xx() * vec_xz.get_scale() * vec_xz.get_scale();
     }
 
-    /** Implementation of N choose M using Min Heap + remove duplicates, multi-threaded
-     * with bug, not in use
-    wff_type
-    operator()(const W &vec_xz, wff_type &det_list, size_t num_coordinates = 1) const
+    NumericalType score(const typename W::mapped_type &value,
+                        const data_matrix_type &weight) const override
     {
-        size_t list_size = det_list.size();
-        if (num_coordinates > list_size)
-            num_coordinates = list_size;
+        return fabs(value[0] * weight + value[1]);
+    }
 
-        using HeapElement = std::pair<NumericalType, value_type>;
-        const auto compareHeapElement = [](const HeapElement &lhs, const HeapElement &rhs) {
-            return lhs.first > rhs.first;
-        };
-        NumericalType w = vec_xz.get_xx() * vec_xz.get_scale() * vec_xz.get_scale(); // truncate to low precision
+    /** Select the top block from current, unique coordinates. */
+    wff_type
+    operator()(const W &vec_xz, wff_type &det_list,
+               size_t num_coordinates = 1, int threads = 1) const override
+    {
+        return this->select_fragment(vec_xz, det_list, num_coordinates, threads);
+    }
 
-#ifndef CDFCI_SOLVER_SERIAL
-        std::vector<HeapElement> global_vector;
-        size_t p = omp_get_max_threads();
-#else
-        size_t p = 1;
-#endif
 
-        // assigning tasks
-        size_t chunk_size = (list_size + p - 1) / p;
-        std::vector<typename wff_type::iterator> chunk_starts(p + 1, det_list.end());
-        chunk_starts[0] = det_list.begin();
-        for (size_t i = 1; i <= p; ++i) {
-            auto it = chunk_starts[i - 1];
-            std::advance(it, chunk_size);
-            if (it == det_list.end())
-                break;
-            else
-                chunk_starts[i] = it;
-        }
-
-#ifndef CDFCI_SOLVER_SERIAL
-#pragma omp parallel firstprivate(w)
-{
-#endif
-        // storing the smallest value on the top
-        std::priority_queue<HeapElement, std::vector<HeapElement>, decltype(compareHeapElement)> min_heap(compareHeapElement);
-
-        // maintaining a set of existing determinants in the heap
-        std::unordered_set<key_type, hasher, key_equal> existing_det;
-
-#ifndef CDFCI_SOLVER_SERIAL
-        size_t tid = omp_get_thread_num();
-#else
-        size_t tid = 0;
-#endif
-        auto start_it = chunk_starts[tid];
-        auto end_it = chunk_starts[tid + 1];
-
-        for (auto it = start_it; it != end_it; ++it)
-        {
-            auto &det = *it;
-            auto x = det.second[0];
-            auto z = det.second[1];
-            NumericalType abs_grad = fabs(x * w + z);
-            // early stop
-            if ((min_heap.size() >= num_coordinates) && (min_heap.top().first > abs_grad))
-                continue;
-
-            if (existing_det.find(det.first) != existing_det.end())
-                continue;
-
-            // fetch the correct z
-            z = vec_xz.get_z(det.first);
-            det.second[1] = z;
-            abs_grad = fabs(x * w + z);
-
-            if (min_heap.size() < num_coordinates) {
-                existing_det.insert(det.first);
-                min_heap.emplace(abs_grad, det);
-            }
-            else if (min_heap.top().first < abs_grad) {
-                existing_det.erase(min_heap.top().second.first);
-                min_heap.pop();
-                existing_det.insert(det.first);
-                min_heap.emplace(abs_grad, det);
-            }
-        }
-
-        assert(min_heap.size() == existing_det.size());
-
-#ifndef CDFCI_SOLVER_SERIAL
-        #pragma omp critical
-        {
-            while (!min_heap.empty()) {
-                global_vector.push_back(min_heap.top());
-                min_heap.pop();
-            }
-        }
-}
-        std::sort(global_vector.begin(), global_vector.end(), [](const auto &a, const auto &b) {
-            return a.first > b.first;
-        });
-
-        // return result (remove duplicates)
-        wff_type result;
-        key_equal KeyEqual;
-        key_type last_seen;
-        for (size_t idx = 0; result.size() != num_coordinates && idx < global_vector.size(); ++idx) {
-            if (KeyEqual(global_vector[idx].second.first, last_seen))
-                continue;
-            last_seen = global_vector[idx].second.first;
-            result.push_back(global_vector[idx].second);
-        }
-        return result;
-#else
-        // return result
-        wff_type result;
-        while (!min_heap.empty()) {
-            result.push_back(min_heap.top().second);
-            min_heap.pop();
-        }
-
-        return result;
-#endif
-    } */
 };
 
 template <typename W>
@@ -316,14 +311,37 @@ class CoordinateUpdate
 {
     using wff_type   = typename W::wff_type;
     using value_type = typename wff_type::value_type;
+    using key_type = typename W::key_type;
 
 public:
     static std::unique_ptr<CoordinateUpdate<H, W>>
     init(const std::string strategy);
 
+    // Build H[I,I] once in row-major order. Serial block updates and MPI
+    // scalar updates use the same entries and determinant ordering.
+    static std::vector<double> build_hii(
+        const H &h, const std::vector<key_type> &selected)
+    {
+        const size_t n = selected.size();
+        std::vector<double> hii(n * n, 0.0);
+        for (size_t i = 0; i < n; ++i)
+            for (size_t j = 0; j <= i; ++j)
+            {
+                key_type det_i = selected[i];
+                key_type det_j = selected[j];
+                const double value = h.get_entry(det_i, det_j);
+                hii[i * n + j] = value;
+                hii[j * n + i] = value;
+            }
+        return hii;
+    }
+
+    // H_II is optional and row-major in det_picked order. MPI already builds
+    // it for the scalar update, so the solver can reuse those matrix entries.
     virtual ScaleFactorType
     operator()(const H &h, const W &vec_xz,
-               wff_type &det_picked) const = 0;
+               wff_type &det_picked,
+               const std::vector<double> *precomputed_hii = nullptr) const = 0;
 
     virtual ~CoordinateUpdate(){};
 };
@@ -426,19 +444,26 @@ public:
 
     ScaleFactorType
     operator()(const H &h, const W &vec_xz,
-               wff_type &det_list) const
+               wff_type &det_list,
+               const std::vector<double> *precomputed_hii = nullptr) const override
     {
+        const size_t n = det_list.size();
+        if (precomputed_hii && precomputed_hii->size() != n * n)
+            throw std::invalid_argument("CoordinateUpdate: H_II size does not match selected block.");
         data_matrix_type xx = vec_xz.get_xx_double();
         const double depsilon = 1e-10; // convergence criterion
         const int max_iter = 10; // maximum iterations for Newton's method
 
+        size_t p = 0;
         for (auto &det_picked : det_list)
         {
             auto det = det_picked.first;
             auto x   = vecmath::slice_first_half(det_picked.second);
             auto z   = vecmath::slice_second_half(det_picked.second);
             auto g   = vec_xz.get_grad(x, z);
-            auto dA  = h.get_diagonal(det);
+            auto dA  = precomputed_hii ? (*precomputed_hii)[p * n + p]
+                                       : h.get_diagonal(det);
+            ++p;
 
             data_type result;
 
@@ -488,24 +513,32 @@ public:
 
     ScaleFactorType
     operator()(const H &h, const W &vec_xz,
-               wff_type &det_list) const
+               wff_type &det_list,
+               const std::vector<double> *precomputed_hii = nullptr) const override
     {
         size_t          n = det_list.size(); // problem size
+        if (precomputed_hii && precomputed_hii->size() != n * n)
+            throw std::invalid_argument("CoordinateUpdate: H_II size does not match selected block.");
         Eigen::VectorXd x_vec(n);            // x[I]
         Eigen::VectorXd z_vec(n);            // z[I]
         Eigen::MatrixXd H_mat(n, n);         // H[I, I]
-        size_t          i = 0, j;
+        std::vector<double> owned_hii;
+        if (!precomputed_hii)
+        {
+            std::vector<typename W::key_type> selected;
+            selected.reserve(n);
+            for (const auto &det : det_list)
+                selected.push_back(det.first);
+            owned_hii = this->build_hii(h, selected);
+            precomputed_hii = &owned_hii;
+        }
+        size_t i = 0;
         for (auto it = det_list.begin(); it != det_list.end(); ++it, ++i)
         {
-            auto det    = it->first;
             x_vec(i)    = it->second[0];
             z_vec(i)    = it->second[1];
-            H_mat(i, i) = h.get_diagonal(det);
-            j           = i + 1;
-            for (auto it_j = it + 1; it_j != det_list.end(); ++it_j, ++j)
-            {
-                H_mat(j, i) = h.get_entry(det, it_j->first);
-            }
+            for (size_t j = 0; j <= i; ++j)
+                H_mat(i, j) = (*precomputed_hii)[i * n + j];
         }
         Eigen::SelfAdjointView<Eigen::MatrixXd, Eigen::Lower> H_sym = H_mat.selfadjointView<Eigen::Lower>();
 

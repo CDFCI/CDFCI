@@ -31,3 +31,19 @@ Each case directory under `regression_tests/` typically contains:
 * These are regression tests for stability and reproducibility, not strict
   full-convergence proofs for every run length.
 * Numerical tolerance is intentionally case-dependent.
+
+## Optional MPI regression tests
+
+Configure with `-DCDFCI_ENABLE_MPI=ON`, build `cdfci`, `cdfci_mpi`, and
+`cdfci_mpi_serial`, then run `ctest --test-dir build -L mpi --output-on-failure`.
+Up to six short cases use the existing H2O/STO-3G FCIDUMP and cover the
+single-rank fallback against serial CDFCI, two-rank scalar and block updates,
+four-rank block updates, two-rank hybrid MPI/OpenMP, and rejection of an invalid
+block size. Hybrid coverage is registered only when OpenMP is available.
+
+The multi-rank cases compare fixed-iteration final energies with a numerical
+baseline. Each MPI launch has a 90-second timeout, and CTest runs these cases serially so
+they do not compete for MPI slots.
+The generated input is placed in the CMake build directory, which must be
+visible to every rank when tests run across nodes. The hybrid case skips when
+the allocation cannot provide two OpenMP threads per rank.

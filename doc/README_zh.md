@@ -18,6 +18,7 @@ CDFCI 将全组态相互作用（FCI）本征值问题重写为一个大规模�
 * 通过 `z_threshold` 进行自适应压缩
 * 确定性且面向内存的波函数存储策略
 * 可选支持 OpenMP（多线程）
+* 支持跨节点计算的 MPI 求解器（可选）
 
 ---
 
@@ -26,7 +27,7 @@ CDFCI 将全组态相互作用（FCI）本征值问题重写为一个大规模�
 本软件包的主要论文为：
 
 * **CDFCI 软件论文**：
-  Y. Zhang, Z. Wang, J. Lu, Y. Li, [*arXiv:2605.04483*, 2026](https://arxiv.org/abs/2605.04483)
+  Y. Zhang, Z. Wang, J. Lu, Y. Li, [*ACM Transactions on Mathematical Software*, 2026](https://doi.org/10.1145/3862630)
 
 具体算法相关论文包括：
 
@@ -87,6 +88,49 @@ cmake --build build --parallel
 * CMake 3.20 或更高版本
 * 依赖库：[Eigen3](https://eigen.tuxfamily.org)（系统未安装时由 CMake 自动下载）
 * 可选依赖：OpenMP
+* 可选依赖：MPI（仅 MPI 编译需要）
+
+---
+
+### MPI 编译与运行
+
+使用同一套 MPI 实现编译和启动程序：
+
+```bash
+cmake -S . -B build-mpi -DCMAKE_BUILD_TYPE=Release -DCDFCI_ENABLE_MPI=ON
+cmake --build build-mpi --target cdfci_mpi_serial cdfci_mpi --parallel
+mpirun -n 2 build-mpi/bin/cdfci_mpi_serial /path/to/input.json
+```
+
+输入文件中设置 `solver.type` 为 `mpi_cdfci`，并在 `solver.mpi_cdfci` 中设置
+`num_iterations`、`report_interval`、`num_coordinates` 等参数。
+`cdfci_mpi_serial` 每个 MPI 进程使用一个 CPU 线程；`cdfci_mpi` 在可用时还支持
+OpenMP。单进程的 `mpi_cdfci` 使用串行/OpenMP 求解路径。每个节点都应使用与编译时
+一致的 MPI 运行库及启动器。标准发布二进制包默认不包含 MPI 程序；集群用户应从源码
+用本地 MPI 实现编译。
+
+MPI 输入中的求解器配置示例：
+
+```json
+{
+  "hamiltonian": {
+    "type": "molecule",
+    "molecule": {"fcidump_path": "/path/to/FCIDUMP", "threshold": 0.0}
+  },
+  "solver": {
+    "type": "mpi_cdfci",
+    "mpi_cdfci": {
+      "num_iterations": 2000,
+      "report_interval": 2000,
+      "num_coordinates": 4,
+      "z_threshold": 0.0
+    }
+  }
+}
+```
+
+MPI 回归测试命令：
+`ctest --test-dir build-mpi -L mpi --output-on-failure`。
 
 ---
 

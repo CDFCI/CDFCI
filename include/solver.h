@@ -19,6 +19,7 @@
 
 #include "coordinate_strategy.h"
 #include "hamiltonian.h"
+#include "solver_common.h"
 #include "wavefunction.h"
 #include <chrono>
 #include <iomanip>
@@ -66,6 +67,7 @@ public:
     Option opt = {{"num_iterations", 10},
                   {"report_interval", 1},
                   {"num_coordinates", 1},
+                  {"coordinate_pick_threads", 1},
                   {"ref_det_occ", Option::array()},
                   {"z_threshold", 0.0},
                   {"z_threshold_search", false},
@@ -85,6 +87,7 @@ public:
     std::string coord_pick_str;              ///< Strategy name for coordinate (determinant) selection.
     std::string coord_update_str;            ///< Strategy name for coordinate update rule.
     size_t num_coordinates;                  ///< Number of coordinates to descend per iteration.
+    int coord_pick_threads;                  ///< Selection threads (0 uses the OpenMP maximum).
 
     std::vector<Orbital> ref_det_occ;        ///< Orbital occupation of reference determinant (e.g. Hartree–Fock).
 
@@ -123,6 +126,7 @@ public:
         coord_pick_str             = opt["coordinate_pick"];
         coord_update_str           = opt["coordinate_update"];
         num_coordinates            = opt["num_coordinates"];
+        coord_pick_threads         = opt["coordinate_pick_threads"];
         z_threshold                = opt["z_threshold"];
         z_threshold_search         = opt["z_threshold_search"];
         max_wavefunction_size      = opt["max_wavefunction_size"];
@@ -134,6 +138,8 @@ public:
 
     void validate_option()
     {
+        if (coord_pick_threads < 0)
+            throw std::invalid_argument("solver.coordinate_pick_threads must be nonnegative.");
         if (report_interval < 1)
         {
             throw std::invalid_argument("solver.report_interval (" +
@@ -218,16 +224,7 @@ public:
     void output_header() const
     {
         if (verbose > 0)
-        {
-            std::cout << std::setw(13) << std::left << "Iteration";
-            std::cout << std::setw(18) << std::right << "Energy";
-            std::cout << std::setw(18) << "dx";
-            std::cout << std::setw(15) << "|x|_0";
-            std::cout << std::setw(15) << "|z|_0";
-            std::cout << std::setw(9) << "|H_i|_0";
-            std::cout << std::setw(10) << "Time";
-            std::cout << std::endl;
-        }
+            cdfci_solver::write_iteration_header(std::cout, "|H_i|_0");
     }
 
     virtual void output_line(size_t iteration,
@@ -307,8 +304,17 @@ public:
                 // Coordinate Pick
                 // det_picked : wff<{det, {x, z}}>
                 wff_type det_picked;
+                int pick_threads = coord_pick_threads;
+#ifdef _OPENMP
+                if (pick_threads == 0)
+                    pick_threads = omp_get_max_threads();
+#else
+                if (pick_threads == 0)
+                    pick_threads = 1;
+#endif
                 timer.measure("Coordinate Pick", [&]()
-                              { det_picked = coord_pick(vec_xz, sub_xz, num_coordinates); });
+                              { det_picked = coord_pick(vec_xz, sub_xz, num_coordinates,
+                                                        pick_threads); });
 
                 // Coordinate Update
                 ScaleFactorType scale_factor;
@@ -567,12 +573,9 @@ public:
             auto dx = vecmath::two_norm(vecmath::slice_first_half(val.second));
             dx_norm += dx * dx;
         }
-        dx_norm = sqrt(dx_norm) * fabs(vec_xz.get_scale());
-        dx_accumulated = this->stopping_dx_damping_factor * dx_accumulated
-                       + dx_norm;
-
-        // Check stopping criterion
-        return (dx_accumulated < this->stopping_dx_threshold);
+        return cdfci_solver::update_convergence(
+            dx_norm, vec_xz.get_scale(), this->stopping_dx_damping_factor,
+            this->stopping_dx_threshold, dx_accumulated);
     }
 
     void output_line(size_t iteration,
@@ -585,22 +588,10 @@ public:
     {
         if (this->verbose == 0) return;
 
-        std::cout << std::setw(13) << std::left << iteration;
-        if (this->shifted) {
-            std::cout << std::setw(18) << std::right << std::fixed
-                      << std::setprecision(10) << vecmath::index(energy, 0) + this->shift_value;
-        } else {
-            std::cout << std::setw(18) << std::right << std::fixed
-                      << std::setprecision(10) << vecmath::index(energy, 0);
-        }
-        std::cout << std::setw(18) << std::scientific
-                  << std::setprecision(4)  << dx;
-        std::cout << std::setw(15) << x_size;
-        std::cout << std::setw(15) << z_size;
-        std::cout << std::setw(9)  << H_i_size;
-        std::cout << std::setw(10) << std::fixed
-                    << std::setprecision(2) << time;
-        std::cout << std::endl;
+        cdfci_solver::write_iteration_line(
+            std::cout, iteration,
+            vecmath::index(energy, 0) + (this->shifted ? this->shift_value : 0.0),
+            dx, x_size, z_size, H_i_size, time);
 
         this->x_size_history.push_back(x_size);
         this->z_size_history.push_back(z_size);
@@ -617,10 +608,8 @@ public:
         if (this->shifted) {
             this->ground_state_energy += this->shift_value;
         }
-        std::cout << "Final FCI Energy: " << std::setw(30)
-                    << std::right << std::fixed
-                    << std::setprecision(16) << this->ground_state_energy << std::endl;
-        std::cout << "Iterations: " << this->iterations << std::endl;
+        cdfci_solver::write_final(
+            std::cout, this->ground_state_energy, this->iterations);
     }
 
     Result get_result() const
