@@ -68,6 +68,13 @@ The package exports the following main symbols:
 - `run_from_pyscf_scf(mf, option=None, solver="cdfci", fcidump_path=None, keep_fcidump=False)`
 - `CDFCIPySCFFCISolver` and `as_pyscf_fcisolver(...)` (available when PySCF is installed)
 
+For single-state CDFCI, `CDFCIResult.energy_history` contains the variational
+energy at each report, including the final partial report.
+`hamiltonian_columns` counts selected determinant columns over the solve;
+`hamiltonian_columns_history` contains the cumulative count at those same
+reports. A column counts once regardless of how many MPI ranks or OpenMP
+workers generate its pieces. These counts exclude initialization work.
+
 ### Option Input Types
 
 For APIs that accept `option`, you may provide:
@@ -105,6 +112,29 @@ option = {
 res = cdfci.run_cdfci(option)
 print(res.energy, res.iterations)
 ```
+
+Single-state CDFCI can request external PT2 with an optional internal Olsen term:
+
+```python
+option["solver"]["cdfci"]["energy_correction"] = {
+    "external": True, "internal": True, "store_history": True,
+}
+res = cdfci.run_cdfci(option)
+print(res.energy)                              # Variational energy.
+print(res.energy_correction.estimator)         # "stored_hc"
+if res.energy_correction.valid:
+    print(res.energy_correction.corrected_energy)
+```
+
+`external=True` enables correction and automatically caches diagonals.
+`internal` defaults to `False` and is evaluated only when `external=True`;
+set `internal=True` to include the internal Olsen term. The single estimator uses
+stored, potentially compressed Hc and leaves the variational result and RDM
+inputs unchanged. The legacy top-level `perturbation` reconstruction entry
+has been removed. Nonfinite estimates have
+`valid=False` and status `non_finite`; finite `unchecked` values provide no
+error bound. See [Energy correction](doc/PERTURBATION_zh.md) for thresholds,
+memory use, and MPI limitations.
 
 ## 6. Run XCDFCI (Excited States)
 

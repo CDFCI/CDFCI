@@ -82,28 +82,15 @@ Fcidump fcidump_frozen_core(Fcidump const              &fci,
 
     // Freeze two-body integral part
     // Step 1: Copy active two-body integral part
-    for (const auto &ij_entry : fci.two_body_integral)
+    fci.for_each_two_body_integral([&](Orbital i, Orbital j, Orbital a, Orbital b, NumericalType integral)
     {
-        auto ij = ij_entry.first;
-        auto i  = ij.first;
-        auto j  = ij.second;
-        auto ii = orbital_remap[i];
-        auto jj = orbital_remap[j];
-        if (ii < 0 || jj < 0)
-            continue;
-        for (const auto &ab_entry : ij_entry.second) // key = (a, b), value = integral
-        {
-            auto ab       = ab_entry.first;
-            auto a        = ab.first;
-            auto b        = ab.second;
-            auto aa       = orbital_remap[a];
-            auto bb       = orbital_remap[b];
-            auto integral = ab_entry.second;
-            if (aa < 0 || bb < 0)
-                continue;
+        const auto ii = orbital_remap[i];
+        const auto jj = orbital_remap[j];
+        const auto aa = orbital_remap[a];
+        const auto bb = orbital_remap[b];
+        if (ii >= 0 && jj >= 0 && aa >= 0 && bb >= 0)
             fci_frozen.two_body_integral[{ii, jj}].insert({{aa, bb}, integral});
-        }
-    }
+    });
     // Step 2: Calculate frozen orbital energy contributed from two boday
     // integral part
     for (auto idx_i = 0; idx_i < frozen_orbital_list.size(); ++idx_i)
@@ -309,55 +296,44 @@ void connection_from_two_body_integral(Fcidump const              &fci,
         }
 
     // Calculate connectivity from two-body
-    for (const auto &ij_entry : fci.two_body_integral)
+    fci.for_each_two_body_integral([&](Orbital i, Orbital j, Orbital a, Orbital b, NumericalType integral)
     {
-        auto ij = ij_entry.first;
-        auto i  = ij.first;
-        auto j  = ij.second;
-        if (i % 2 == 1 || j % 2 == 1)
-            continue; // Skip Beta spin.
-        if (i > j)
-            continue;
-        for (const auto &ab_entry : ij_entry.second)
+        if (i % 2 == 1 || j % 2 == 1 || i > j)
+            return;
+        if (a % 2 == 1 || b % 2 == 1)
+            return; // Skip Beta spin.
+        if (a > b)
+            return;
+        if (fabs(integral) > threshold)
         {
-            auto ab = ab_entry.first;
-            auto a  = ab.first;
-            auto b  = ab.second;
-            if (a % 2 == 1 || b % 2 == 1)
-                continue; // Skip Beta spin.
-            if (a > b)
-                continue;
-            if (fabs(ab_entry.second) > threshold)
+            if (!symmetry_group_list.empty())
             {
-                if (!symmetry_group_list.empty())
+                if (!fci.orbital_symmetries.empty())
                 {
-                    if (!fci.orbital_symmetries.empty())
-                    {
-                        if (std::find(symmetry_group_list.begin(),
-                                      symmetry_group_list.end(),
-                                      fci.orbital_symmetries[i]) != symmetry_group_list.end())
-                            continue;
-                        if (std::find(symmetry_group_list.begin(),
-                                      symmetry_group_list.end(),
-                                      fci.orbital_symmetries[j]) != symmetry_group_list.end())
-                            continue;
-                        if (std::find(symmetry_group_list.begin(),
-                                      symmetry_group_list.end(),
-                                      fci.orbital_symmetries[a]) != symmetry_group_list.end())
-                            continue;
-                        if (std::find(symmetry_group_list.begin(),
-                                      symmetry_group_list.end(),
-                                      fci.orbital_symmetries[b]) != symmetry_group_list.end())
-                            continue;
-                    }
+                    if (std::find(symmetry_group_list.begin(),
+                                  symmetry_group_list.end(),
+                                  fci.orbital_symmetries[i]) != symmetry_group_list.end())
+                        return;
+                    if (std::find(symmetry_group_list.begin(),
+                                  symmetry_group_list.end(),
+                                  fci.orbital_symmetries[j]) != symmetry_group_list.end())
+                        return;
+                    if (std::find(symmetry_group_list.begin(),
+                                  symmetry_group_list.end(),
+                                  fci.orbital_symmetries[a]) != symmetry_group_list.end())
+                        return;
+                    if (std::find(symmetry_group_list.begin(),
+                                  symmetry_group_list.end(),
+                                  fci.orbital_symmetries[b]) != symmetry_group_list.end())
+                        return;
                 }
-                stream << tab << "edge [\n";
-                stream << tab << tab << "source " << i / 2 * (fci.norb / 2) + j / 2 << "\n";
-                stream << tab << tab << "target " << a / 2 * (fci.norb / 2) + b / 2 << "\n";
-                stream << tab << "]\n";
             }
+            stream << tab << "edge [\n";
+            stream << tab << tab << "source " << i / 2 * (fci.norb / 2) + j / 2 << "\n";
+            stream << tab << tab << "target " << a / 2 * (fci.norb / 2) + b / 2 << "\n";
+            stream << tab << "]\n";
         }
-    }
+    });
 
     stream << "]\n";
 }

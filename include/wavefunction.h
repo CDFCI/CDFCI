@@ -23,6 +23,8 @@
 #include "determinant.h"
 #include "hamiltonian.h"
 #include <cmath>
+#include <limits>
+#include <cstddef>
 #include <type_traits>
 
 #define DEFINE_ACCESSORS(NAME, MEMBER)                                 \
@@ -59,6 +61,8 @@ public:
     using quad_data_type = std::conditional_t<(NSTATES == 1), QUAD_PRECISION, std::array<QUAD_PRECISION, NSTATES>>;
     using quad_data_matrix_type = std::conditional_t<(NSTATES == 1), QUAD_PRECISION, std::array<QUAD_PRECISION, NSTATES * NSTATES>>;
 
+    using count_delta_type = std::ptrdiff_t;
+
     static constexpr int NSTATES_val = NSTATES; // number of states stored
     int num_states = 1; // number of states desired
 
@@ -74,9 +78,6 @@ protected:
     ScaleFactorType scale_factor_ = static_cast<ScaleFactorType>(1.0);
     // energy estimate
     data_type energy_ = {};
-
-    // number of nonzeros
-    std::array<size_t, 2> size_ = {};
 
     size_t capacity_ = 0;
 
@@ -97,7 +98,6 @@ public:
         norm_square_ = {};
         dot_product_ = {};
         scale_factor_ = static_cast<ScaleFactorType>(1.0);
-        size_ = {};
     }
 
     void reserve_capacity(size_t capacity = 16)
@@ -120,24 +120,6 @@ public:
     iterator end() { return data_.end(); }
 
     /* Other member functions */
-    size_t size_x() const { return size_[0]; }
-    void update_size_x(size_t n)
-    {
-#ifdef _OPENMP
-#pragma omp atomic update
-#endif
-        size_[0] += n;
-    }
-
-    size_t size_z() const { return size_[1]; }
-    void update_size_z(size_t n)
-    {
-#ifdef _OPENMP
-#pragma omp atomic update
-#endif
-        size_[1] += n;
-    }
-
     size_t size() const { return data_.size(); }
 
     DEFINE_ACCESSORS(xx, norm_square_[0])
@@ -301,22 +283,35 @@ public:
     using typename Base::iterator;
     using typename Base::const_iterator;
     using value_type = typename Container::value_type;
+    using typename Base::count_delta_type;
 
 protected:
     using Base::data_;
     using Base::norm_square_;
     using Base::dot_product_;
     using Base::scale_factor_;
-    using Base::size_;
     using Base::capacity_;
+
+    // A fragment carries signed changes, never wavefunction nonzero totals.
+    count_delta_type z_count_delta_ = 0;
 
 public:
     WaveFunctionFragment(size_t capacity_ = 16)
         : Base(capacity_){}
 
-    void clear()
+    void clear() override
     {
         Base::clear();
+        z_count_delta_ = 0;
+    }
+
+    count_delta_type z_count_delta() const { return z_count_delta_; }
+    void add_z_count_delta(count_delta_type delta)
+    {
+#ifdef _OPENMP
+#pragma omp atomic update
+#endif
+        z_count_delta_ += delta;
     }
 
     void push_back(const value_type &val) { data_.push_back(val); } // const reference
@@ -329,11 +324,16 @@ public:
     { data_.append(sub_xz); }
 };
 
-template <typename Container, int NSTATES = 1>
-class WaveFunction : public WaveFunctionBase<Container, NSTATES>
+template <typename Container, int NSTATES = 1, bool CACHE_HII = false>
+class WaveFunction : public WaveFunctionBase<typename Container::template rebind<
+    std::array<NumericalType, 2 * NSTATES + (CACHE_HII ? 1 : 0)>>, NSTATES>
 {
 public:
-    using Base = WaveFunctionBase<Container, NSTATES>;
+    static constexpr bool cache_hii = CACHE_HII;
+    static_assert(!CACHE_HII || NSTATES == 1, "H_ii caching supports one state");
+    using container_type = typename Container::template rebind<
+        std::array<NumericalType, 2 * NSTATES + (CACHE_HII ? 1 : 0)>>;
+    using Base = WaveFunctionBase<container_type, NSTATES>;
     using typename Base::key_type;
     using typename Base::mapped_type;
     using typename Base::hasher;
@@ -348,6 +348,7 @@ public:
     using typename Base::data_matrix_type;
     using typename Base::quad_data_type;
     using typename Base::quad_data_matrix_type;
+    using typename Base::count_delta_type;
 
 protected:
     /* Data */
@@ -355,10 +356,35 @@ protected:
     using Base::norm_square_;
     using Base::dot_product_;
     using Base::scale_factor_;
-    using Base::size_;
     using Base::capacity_;
 
+    // Only the main wavefunction owns nonnegative nonzero counts.
+    std::array<size_t, 2> size_ = {};
+
+    static void apply_count_delta(size_t &count, count_delta_type delta)
+    {
+        if (delta >= 0) {
+            const auto increase = static_cast<size_t>(delta);
+            if (increase > std::numeric_limits<size_t>::max() - count)
+                throw std::overflow_error("Wavefunction nonzero count overflow");
+            count += increase;
+        } else {
+            // Avoid negating the minimum signed value.
+            const auto decrease = static_cast<size_t>(-(delta + 1)) + 1;
+            if (decrease > count)
+                throw std::logic_error("Wavefunction nonzero count would become negative");
+            count -= decrease;
+        }
+    }
+
     NumericalType max_load_factor_;
+
+    static mapped_type empty_record()
+    {
+        mapped_type value{};
+        if constexpr (CACHE_HII) value[2] = std::numeric_limits<NumericalType>::quiet_NaN();
+        return value;
+    }
 
 public:
     /* Constructors */
@@ -370,57 +396,116 @@ public:
     /* Destructor */
     virtual ~WaveFunction() {}
 
-    NumericalType max_load_factor() const { return max_load_factor_; }
-
-private:
-    struct XUpdate {
-        mapped_type old = {};
-        int size_delta = 0;
-    };
-
-    XUpdate add_x_entry(key_type &det, data_type dx)
+    void clear() override
     {
-        mapped_type val_new = {};
-        add_assign_first_half(val_new, dx);
-        XUpdate result;
-        result.size_delta = !is_zero_on_first_half(val_new);
-        auto update_functor = [dx, &result](mapped_type &val) {
-            result.old = val;
-            const bool old_nonzero = !is_zero_on_first_half(val);
-            add_assign_first_half(val, dx);
-            result.size_delta = static_cast<int>(!is_zero_on_first_half(val)) - old_nonzero;
-            return false;
-        };
-        upsert(data_, det, update_functor, val_new);
-        return result;
+        Base::clear();
+        size_ = {};
     }
 
-    struct ZUpdate {
-        data_type x = {};
-        int size_delta = 0;
-    };
+    size_t size_x() const { return size_[0]; }
+    size_t size_z() const { return size_[1]; }
 
-    ZUpdate add_z_entry(key_type &det, data_type dz)
+    // Commit signed changes only after the corresponding parallel updates finish.
+    void apply_x_count_delta(count_delta_type delta) { apply_count_delta(size_[0], delta); }
+    void apply_z_count_delta(count_delta_type delta) { apply_count_delta(size_[1], delta); }
+
+    // Coefficients used by the existing recalculate_z_on_load option.
+    wff_type variational_coefficient_fragment() const
     {
-        mapped_type val_new = {};
-        add_assign_second_half(val_new, dz);
-        ZUpdate result;
-        result.size_delta = !is_zero_on_second_half(val_new);
-        auto update_functor = [dz, &result](mapped_type &val) {
-            result.x = slice_first_half(val);
-            const bool old_nonzero = !is_zero_on_second_half(val);
-            add_assign_second_half(val, dz);
-            result.size_delta = static_cast<int>(!is_zero_on_second_half(val)) - old_nonzero;
+        static_assert(NSTATES == 1, "Coefficient extraction requires a single state");
+        wff_type coefficients(this->size_x());
+        loop([&](const auto &entry) {
+            if (entry.second[0] != 0) {
+                mapped_type value = empty_record();
+                value[0] = entry.second[0];
+                if constexpr (CACHE_HII) value[2] = entry.second[2];
+                coefficients.push_back(entry.first, value);
+            }
+        });
+        return coefficients;
+    }
+
+    // Call after loading/initialization and any Hamiltonian energy shift.
+    // Every stored row then has an ordinary double H_ii in its third slot.
+    template <typename H>
+    void cache_diagonals(const H &ham, bool only_missing = true)
+    {
+        if constexpr (CACHE_HII) {
+            data_.loop([&](auto &entry) {
+                if (only_missing && !std::isnan(entry.second[2])) return;
+                auto det = entry.first;
+                entry.second[2] = ham.get_diagonal(det);
+            });
+        }
+    }
+
+    // Reuse a stored diagonal; fill an unset cache under the entry lock.
+    // A missing determinant is evaluated without inserting a coefficient row.
+    template <typename H>
+    NumericalType get_diagonal(const H &ham, key_type det)
+    {
+        if constexpr (CACHE_HII) {
+            NumericalType diagonal = 0;
+            if (update_fn(data_, det, [&](auto &value) {
+                    if (std::isnan(value[2])) value[2] = ham.get_diagonal(det);
+                    diagonal = value[2];
+                    return false;
+                }))
+                return diagonal;
+        }
+        return ham.get_diagonal(det);
+    }
+
+    NumericalType max_load_factor() const { return max_load_factor_; }
+
+    // Keep b, c^T b, counts, and cached H_ii in the shifted Hamiltonian's origin.
+    void apply_energy_shift(NumericalType shift)
+    {
+        data_.loop([&](auto &entry) {
+            const bool had_z = !is_zero_on_second_half(entry.second);
+            add_assign_second_half(entry.second,
+                multiply(slice_first_half(entry.second), -shift));
+            this->apply_z_count_delta(static_cast<int>(!is_zero_on_second_half(entry.second)) - had_z);
+            if constexpr (CACHE_HII) entry.second[2] -= shift;
+        });
+        add_assign(dot_product_, multiply(norm_square_[0], -static_cast<QUAD_PRECISION>(shift)));
+        if (this->size_x() != 0) this->compute_variational_energy();
+    }
+
+private:
+    // Update one entry and return its previous record (zero if newly inserted).
+    mapped_type add_x_entry(key_type &det, data_type dx)
+    {
+        mapped_type val_new = empty_record();
+        add_assign_first_half(val_new, dx);
+        mapped_type old_value = {};
+        auto update_functor = [dx, &old_value](mapped_type &val) {
+            old_value = val;
+            add_assign_first_half(val, dx);
             return false;
         };
         upsert(data_, det, update_functor, val_new);
-        return result;
+        return old_value;
+    }
+
+    mapped_type add_z_entry(key_type &det, data_type dz)
+    {
+        mapped_type val_new = empty_record();
+        add_assign_second_half(val_new, dz);
+        mapped_type old_value = {};
+        auto update_functor = [dz, &old_value](mapped_type &val) {
+            old_value = val;
+            add_assign_second_half(val, dz);
+            return false;
+        };
+        upsert(data_, det, update_functor, val_new);
+        return old_value;
     }
 
     mapped_type set_z_entry(key_type &det, data_type new_z)
     {
         mapped_type old_value = {};
-        mapped_type val_new = {};
+        mapped_type val_new = empty_record();
         assign_second_half(val_new, new_z);
         auto update_functor = [new_z, &old_value](mapped_type &val) {
             old_value = val;
@@ -442,7 +527,8 @@ public:
 
     mapped_type local_get_value_or_zero(const key_type &det) const
     {
-        mapped_type value = {};
+        // Missing coefficients are zero; a missing diagonal is unknown, not 0.
+        mapped_type value = empty_record();
         auto found = data_.find_val(det);
         if (found)
             value = *found;
@@ -451,11 +537,11 @@ public:
 
     void local_add_x(key_type &det, data_type dx)
     {
-        XUpdate result = add_x_entry(det, dx);
-#ifdef _OPENMP
-#pragma omp atomic update
-#endif
-        size_[0] += result.size_delta;
+        const auto old_value = add_x_entry(det, dx);
+        auto new_value = old_value;
+        add_assign_first_half(new_value, dx);
+        apply_x_count_delta(static_cast<int>(!is_zero_on_first_half(new_value)) -
+                            static_cast<int>(!is_zero_on_first_half(old_value)));
     }
 
     void local_add_z(key_type &det, data_type dz)
@@ -467,28 +553,23 @@ public:
     // same key lookup/lock. The caller decides whether an absent key is kept.
     data_type local_add_z_and_get_x(key_type &det, data_type dz)
     {
-        ZUpdate result = add_z_entry(det, dz);
-#ifdef _OPENMP
-#pragma omp atomic update
-#endif
-        size_[1] += result.size_delta;
-        return result.x;
+        const auto old_value = add_z_entry(det, dz);
+        auto new_value = old_value;
+        add_assign_second_half(new_value, dz);
+        apply_z_count_delta(static_cast<int>(!is_zero_on_second_half(new_value)) -
+                            static_cast<int>(!is_zero_on_second_half(old_value)));
+        return slice_first_half(old_value);
     }
 
     // Add dz to z[det] and return the change in the number of nonzero z entries
     // (+1, 0, or -1). The batch caller sums these changes before updating size_z.
-    int local_add_z_and_get_size_delta(key_type &det, data_type dz)
+    count_delta_type local_add_z_and_get_size_delta(key_type &det, data_type dz)
     {
-        return add_z_entry(det, dz).size_delta;
-    }
-
-    void local_commit_z_count_delta(long long delta)
-    {
-        // Apply the batch's total after all parallel z updates finish.
-        if (delta >= 0)
-            size_[1] += static_cast<size_t>(delta);
-        else
-            size_[1] -= static_cast<size_t>(-delta);
+        const auto old_value = add_z_entry(det, dz);
+        auto new_value = old_value;
+        add_assign_second_half(new_value, dz);
+        return static_cast<int>(!is_zero_on_second_half(new_value)) -
+               static_cast<int>(!is_zero_on_second_half(old_value));
     }
 
     void local_set_z(key_type &det, data_type new_z)
@@ -498,10 +579,7 @@ public:
         mapped_type new_value = {};
         assign_second_half(new_value, new_z);
         bool new_has_z = !is_zero_on_second_half(new_value);
-        if (!old_has_z && new_has_z)
-            this->update_size_z(1);
-        else if (old_has_z && !new_has_z)
-            --size_[1];
+        apply_z_count_delta(static_cast<int>(new_has_z) - static_cast<int>(old_has_z));
     }
 
     void set_global_scalars(data_matrix_type xx,
@@ -517,8 +595,7 @@ public:
     /* Update x or z */
     void update_x(key_type &det, data_type dx)
     {
-        mapped_type vec_xz = add_x_entry(det, dx).old;
-        int new_element = is_zero_on_first_half(vec_xz);
+        const auto vec_xz = add_x_entry(det, dx);
 
         // Update xx, xz and size
         // (x + dx)'*(x + dx) = x'*x + dx'*x + x'*dx +  dx'*dx
@@ -540,7 +617,10 @@ public:
                     delta_xz[IDX(i, j)] = dx[i] * vec_xz[Z(j)];
             this->update_xz(delta_xz);
         }
-        this->update_size_x(new_element);
+        auto new_value = vec_xz;
+        add_assign_first_half(new_value, dx);
+        this->apply_x_count_delta(static_cast<int>(!is_zero_on_first_half(new_value)) -
+                                 static_cast<int>(!is_zero_on_first_half(vec_xz)));
         return;
     }
 
@@ -553,8 +633,9 @@ public:
     // of *this need to be updated outside this function.
     //   Assume sub_xz is properly initialized.
     //   New z is inserted only if abs(z) > z_threshould.
-    template<typename C>
-    data_type update_z(C &column, data_type dx,
+    template<typename C, typename H>
+    data_type update_z(C &column, data_type dx, H &ham,
+                  const key_type &parent, NumericalType parent_diagonal,
                   wff_type &sub_xz,
                   NumericalType z_threshold = 0.0)
     {
@@ -569,24 +650,36 @@ public:
             data_type dz = multiply(dx, h);
 
             mapped_type vec_xz = {};
-            mapped_type val_new = {};
+            mapped_type val_new = empty_record();
             add_assign_second_half(vec_xz, dz);
             add_assign_second_half(val_new, dz);
 
-            int new_element = 1;
-            auto update_functor = [dz, &vec_xz, &new_element](mapped_type &val) {
-                new_element = is_zero_on_second_half(val);
+            count_delta_type new_element = 1;
+            auto update_functor = [&, dz](mapped_type &val) {
+                if constexpr (CACHE_HII) {
+                    if (std::isnan(val[2]))
+                        val[2] = ham.get_connected_diagonal(parent, det, parent_diagonal);
+                }
+                new_element = -static_cast<int>(!is_zero_on_second_half(val));
                 add_assign_second_half(val, dz); // z += dz
+                new_element += !is_zero_on_second_half(val);
                 vec_xz = val;
                 return false;
             };
             auto dz_norm = max_norm(multiply(dz, scale));
             if (dz_norm > z_threshold)
             {
-                // insert val_new or update vec_xz
-                upsert(data_, det, update_functor, val_new);
+                // Only a missing row needs a new diagonal.
+                if constexpr (CACHE_HII) {
+                    if (!update_fn(data_, det, update_functor)) {
+                        val_new[2] = ham.get_connected_diagonal(parent, det, parent_diagonal);
+                        upsert(data_, det, update_functor, val_new);
+                    }
+                } else {
+                    upsert(data_, det, update_functor, val_new);
+                }
 
-                sub_xz.update_size_z(new_element);
+                sub_xz.add_z_count_delta(new_element);
                 if constexpr (NSTATES == 1) {
                     delta_xz += vec_xz[0] * dz;
                 } else {
@@ -601,6 +694,7 @@ public:
                 bool exist_z_flag = update_fn(data_, det, update_functor);
                 if (exist_z_flag)
                 {
+                    sub_xz.add_z_count_delta(new_element);
                     if constexpr (NSTATES == 1) {
                         delta_xz += vec_xz[0] * dz;
                     } else {
@@ -639,6 +733,13 @@ public:
             data_type dx = slice_first_half(keyval.second);
 
             update_x(det, dx);
+            if constexpr (CACHE_HII) {
+                if (!std::isnan(keyval.second[2]))
+                    update_fn(data_, det, [&](auto &value) {
+                        if (std::isnan(value[2])) value[2] = keyval.second[2];
+                        return false;
+                    });
+            }
         }
 
         // For (det, dx) in det_picked, update z[i] += h(i, det) * dx
@@ -660,19 +761,24 @@ public:
             key_type det = keyval.first;
             data_type dx = slice_first_half(keyval.second);
             data_type new_z = {};
+            NumericalType parent_diagonal = 0;
+            if constexpr (CACHE_HII) parent_diagonal = get_diagonal(h, det);
 
 #ifndef CDFCI_SOLVER_SERIAL
             #pragma omp taskgroup
             {
-                generate_parallel_task(det, dx, h_shared, sub_xz, new_z, z_threshold);
+                generate_parallel_task(det, dx, h_shared, sub_xz, new_z, z_threshold, parent_diagonal);
 
                 for (size_t tid = 0; tid < inner_tasks; ++tid)
                     generate_parallel_task(det, dx, h_shared, sub_xz, new_z, z_threshold,
-                tid, inner_tasks);
+                parent_diagonal, tid, inner_tasks);
             }
 #else
-            auto column = h.get_column(det);
-            new_z = update_z(column, dx, sub_xz, z_threshold);
+            auto column = [&]() {
+                if constexpr (CACHE_HII) return h.get_column(det, &parent_diagonal);
+                else return h.get_column(det);
+            }();
+            new_z = update_z(column, dx, h, det, parent_diagonal, sub_xz, z_threshold);
 #endif
             assign_second_half(keyval.second, new_z);
         }
@@ -680,6 +786,10 @@ public:
 #ifndef CDFCI_SOLVER_SERIAL
 }
 #endif
+
+        // The table already includes all worker writes. Commit their signed
+        // count change before exact reinsertion can remove a newly nonzero z.
+        this->apply_z_count_delta(sub_xz.z_count_delta());
 
         // For (det, new_z) in det_picked, reinsert new_z and update xz
         // We always ensure xz = x'*z, z could be compressed
@@ -693,7 +803,6 @@ public:
 
         // Reduce sub_xz to *this
         this->update_xz(sub_xz.get_xz());
-        this->update_size_z(sub_xz.size_z());
 
         return;
     }
@@ -702,27 +811,30 @@ public:
     void generate_parallel_task(key_type &det, data_type dx,             // read-only, defined first-private
                                 std::shared_ptr<H> h_shared,                 // shared pointer
                                 wff_type &sub_xz, data_type &new_z,      // shared variable that is updated in critical area
-                                NumericalType z_threshold,
+                                NumericalType z_threshold, NumericalType parent_diagonal,
                                 int tid = 0, int inner_tasks = 0)
     {
 #ifndef CDFCI_SOLVER_SERIAL
-        #pragma omp task firstprivate(det, dx) shared(sub_xz, new_z)
+        #pragma omp task firstprivate(det, dx, parent_diagonal) shared(sub_xz, new_z)
         {
             typename H::Column column_parallel;
-            if (inner_tasks == 0)
-                column_parallel = h_shared->get_column_serial_part(det);
-            else
+            if (inner_tasks == 0) {
+                if constexpr (CACHE_HII)
+                    column_parallel = h_shared->get_column_serial_part(det, &parent_diagonal);
+                else
+                    column_parallel = h_shared->get_column_serial_part(det);
+            } else
                 column_parallel = h_shared->get_column_parallel_part(det, tid, inner_tasks);
 
             wff_type sub_xz_parallel;
             data_type new_z_parallel;
-            new_z_parallel = update_z(column_parallel, dx, sub_xz_parallel, z_threshold);
+            new_z_parallel = update_z(column_parallel, dx, *h_shared, det, parent_diagonal, sub_xz_parallel, z_threshold);
 
             // Reduce sub_xz_parallel to sub_xz
             #pragma omp critical
             {
                 sub_xz.update_xz(sub_xz_parallel.get_xz());
-                sub_xz.update_size_z(sub_xz_parallel.size_z());
+                sub_xz.add_z_count_delta(sub_xz_parallel.z_count_delta());
                 sub_xz.append(sub_xz_parallel);
                 add_assign(new_z, new_z_parallel);
             }
@@ -734,9 +846,9 @@ public:
     // The purpose is to prevent the container to expand automatically, since
     // I do not find a way to disable automatic expansion.
     void check_overflow() const {
-        if (this->size_z() > max_load_factor() * this->capacity())
+        if (this->size() > max_load_factor() * this->capacity())
         {
-            std::cout << this->size_z() << ' ' << max_load_factor() << ' '
+            std::cout << this->size() << ' ' << max_load_factor() << ' '
                       << this->capacity() << std::endl;
             throw std::overflow_error(
                 "The wave function is almost full. Please increase max_memory "
@@ -747,6 +859,11 @@ public:
     void reinsert_new_z(key_type &det, data_type new_z)
     {
         mapped_type vec_xz = set_z_entry(det, new_z);
+        mapped_type new_value{};
+        assign_second_half(new_value, new_z);
+        const count_delta_type size_delta = static_cast<int>(!is_zero_on_second_half(new_value)) -
+                               static_cast<int>(!is_zero_on_second_half(vec_xz));
+        this->apply_z_count_delta(size_delta);
 
         // Update xz
         // x*(z+dz) = xz + x*dz
@@ -770,7 +887,12 @@ public:
     void loop(Func&& f) const {
         data_.loop(std::forward<Func>(f));
     }
-    /* I/O */
+    template <typename Func>
+    auto sum(Func &&f) const {
+        return data_.sum(std::forward<Func>(f));
+    }
+
+    /* I/O: keep develop's coefficient/Hc format for single-state CDFCI. */
     int load_wavefunction(const std::string& path)
     {
         std::ifstream file(path, std::ios::in | std::ios::binary);
@@ -779,35 +901,51 @@ public:
             return -1;
         }
         try {
-            const int status = data_.load_from_file(file);
-            if (status != 0) {
-                return status;
+            if constexpr (CACHE_HII) {
+                // Files retain develop's {c, Hc} layout; H_ii is rebuilt after loading.
+                uint64_t count = 0;
+                if (!load(file, count)) return -2;
+                data_.clear();
+                for (uint64_t i = 0; i < count; ++i) {
+                    key_type det{};
+                    std::array<NumericalType, 2> coefficients{};
+                    if (!load(file, det) || !load(file, coefficients)) return -2;
+                    mapped_type value = empty_record();
+                    value[0] = coefficients[0];
+                    value[1] = coefficients[1];
+                    upsert(data_, det, [&](auto &existing) {
+                        existing = value;
+                        return false;
+                    }, value);
+                }
+            } else {
+                const int status = data_.load_from_file(file);
+                if (status != 0) return status;
             }
-        } catch (const std::exception& e) {
-            std::cerr << "Exception: " << e.what() << std::endl;
-            return -1; // Return error code for exception
+            size_t size_x = 0, size_z = 0;
+            data_matrix_type xx = {}, xz = {};
+            // develop writes scale as double, regardless of ScaleFactorType.
+            double scale = 1;
+            if (!load(file, size_x) || !load(file, size_z) ||
+                !load(file, xx) || !load(file, xz) || !load(file, scale)) return -2;
+            size_ = {size_x, size_z};
+            norm_square_[0] = this->to_quad_precision(xx);
+            dot_product_ = this->to_quad_precision(xz);
+            scale_factor_ = static_cast<ScaleFactorType>(scale);
+            this->energy_ = {};
+            if (size_x != 0) this->compute_variational_energy();
+            std::cout << "Load wavefunction with size_x = " << size_x
+                      << ", size_z = " << size_z << std::endl;
+        } catch (const std::exception& error) {
+            std::cerr << "Exception: " << error.what() << std::endl;
+            return -1;
         }
-        size_t size_x, size_z;
-        load(file, size_x);
-        load(file, size_z);
-        std::cout << "Load wavefunction with size_x = " << size_x
-                    << ", size_z = " << size_z << std::endl;
-        size_ = {size_x, size_z};
-        data_matrix_type xx_check = {};
-        data_matrix_type xz_check = {};
-        load(file, xx_check);
-        load(file, xz_check);
-        load(file, scale_factor_);
-        this->print_xx_xz(xx_check, xz_check);
-
-        norm_square_[0] = this->to_quad_precision(xx_check);
-        dot_product_ = this->to_quad_precision(xz_check);
-        file.close();
-        return 0; // Success
+        return 0;
     }
 
-
-    int dump_wavefunction(const std::string& path)
+    // Legacy checkpoints have no energy-origin metadata. Undo the supplied
+    // Hamiltonian shift in the serialized b and c^T b, without changing *this.
+    int dump_wavefunction(const std::string& path, NumericalType energy_shift = 0.0)
     {
         std::ofstream file(path, std::ios::out | std::ios::binary);
         if (!file) {
@@ -815,27 +953,44 @@ public:
             return -1;
         }
         try {
-            data_.dump_to_file(file);
-        } catch (const std::exception& e) {
-            std::cerr << "Exception: " << e.what() << std::endl;
-            return -1; // Return error code for exception
+            const uint64_t count = static_cast<uint64_t>(data_.size());
+            dump(file, count);
+            size_t size_z = 0;
+            data_.loop([&](const auto &entry) {
+                auto value = entry.second;
+                if (energy_shift != 0)
+                    add_assign_second_half(value,
+                        multiply(slice_first_half(value), energy_shift));
+                size_z += !is_zero_on_second_half(value);
+                dump(file, entry.first);
+                if constexpr (CACHE_HII) {
+                    const std::array<NumericalType, 2> coefficients{
+                        value[0], value[1]};
+                    dump(file, coefficients);
+                } else {
+                    dump(file, value);
+                }
+            });
+            if (!file) return -2;
+            const size_t size_x = this->size_x();
+            dump(file, size_x);
+            dump(file, size_z);
+            auto product = this->get_xz();
+            if (energy_shift != 0)
+                add_assign(product, multiply(this->get_xx(), static_cast<QUAD_PRECISION>(energy_shift)));
+            const data_matrix_type xx = this->get_xx_double(), xz = this->to_double_precision(product);
+            const double scale = static_cast<double>(scale_factor_);
+            dump(file, xx);
+            dump(file, xz);
+            dump(file, scale);
+            file.close();
+            return file ? 0 : -2;
+        } catch (const std::exception& error) {
+            std::cerr << "Exception: " << error.what() << std::endl;
+            return -1;
         }
-        size_t size_x = this->size_x();
-        size_t size_z = this->size_z();
-        std::cout << "Dump wavefunction with size_x = " << size_x
-                    << ", size_z = " << size_z << std::endl;
-        dump(file, size_x);
-        dump(file, size_z);
-
-        data_matrix_type xx = this->get_xx_double();
-        data_matrix_type xz = this->get_xz_double();
-        double scale = (double) scale_factor_;
-        dump(file, xx);
-        dump(file, xz);
-        dump(file, scale);
-        file.close();
-        return 0; // Success
     }
+
 
 };
 

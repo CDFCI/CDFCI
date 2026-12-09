@@ -20,6 +20,8 @@
 #include "lib/libcuckoo/cuckoohash_map.hh"
 #include "lib/robin_hood/robin_hood.h"
 #include "config.h"
+#include "vecmath.h"
+#include <utility>
 #include <fstream>
 #include <type_traits>
 #include <unordered_map>
@@ -33,6 +35,8 @@ template <typename Key, typename T, typename Hash = std::hash<Key>,
 class ContainerRobinhood
 {
 public:
+    template <typename Value>
+    using rebind = ContainerRobinhood<Key, Value, Hash, Pred>;
     using hash_map       = robin_hood::unordered_flat_map<Key, T, Hash, Pred>;
     using key_type       = typename hash_map::key_type;
     using mapped_type    = typename hash_map::mapped_type;
@@ -90,6 +94,17 @@ public:
     void loop(Func&& f) const {
         for (const auto& elem : data_)
             f(elem);
+    }
+
+    template <typename Func>
+    auto sum(Func &&f) const {
+        using Sum = std::decay_t<
+            std::invoke_result_t<Func&, const value_type&>
+        >;
+        Sum result{};
+        for (const auto &entry : data_)
+            vecmath::add_assign(result, f(entry));
+        return result;
     }
 
     int load_from_file(std::ifstream& file) {
@@ -158,14 +173,17 @@ using ContainerStd = std::unordered_map<Key, T, Hash, Pred>;
 
 /* Concurrent hash table */
 
-// wrapper of cuckoohash_map, multiple threads, medium speed, sensitive to the hash
-// function wrapper is used to provide interfaces as std::unordered_map
+// wrapper of cuckoohash_map, multiple threads, medium speed, sensitive to
+// the hash function
+// wrapper is used to provide interfaces as std::unordered_map
 // it does not have native const_iterator find.
 template <typename Key, typename T, typename Hash = std::hash<Key>,
           typename Pred = std::equal_to<Key>>
 class ContainerCuckoo
 {
 public:
+    template <typename Value>
+    using rebind = ContainerCuckoo<Key, Value, Hash, Pred>;
     using hash_map        = libcuckoo::cuckoohash_map<Key, T, Hash, Pred>;
     using key_type        = typename hash_map::key_type;
     using mapped_type     = typename hash_map::mapped_type;
@@ -182,7 +200,7 @@ public:
     using const_iterator  = typename hash_map::locked_table::const_iterator;
 
 protected:
-    hash_map data_;
+    mutable hash_map data_; // Const readers still acquire the table's synchronization lock.
 
 public:
     /* Destructor */
@@ -282,9 +300,46 @@ public:
     template <typename Func>
     void loop(Func&& f) const {
         auto locked_table = data_.lock_table();
-        for (const auto& elem : data_)
+        for (const auto& elem : locked_table)
             f(elem);
         locked_table.unlock();
+    }
+
+    // Determinants are divided into chunks, and each chunk is summed in
+    // parallel. Table is locked throughout the read-only reduction.
+    template <typename Func>
+    auto sum(Func &&f) const {
+        using Sum = std::decay_t<
+            std::invoke_result_t<Func&, const value_type&>
+        >;
+        auto table = data_.lock_table();
+        // entries per reduction chunk, empirical default 2048
+        constexpr size_t reduction_chunk_entries = 2048;
+        std::vector<std::pair<const_iterator, const_iterator>> ranges;
+        auto first = table.cbegin();
+        auto current = first;
+        size_t count = 0;
+        for (; current != table.cend(); ++current) {
+            if (count++ == reduction_chunk_entries) {
+                ranges.emplace_back(first, current);
+                first = current;
+                count = 1;
+            }
+        }
+        if (count != 0) ranges.emplace_back(first, current);
+        std::vector<Sum> partial(ranges.size());
+#if defined(_OPENMP) && !defined(CDFCI_SOLVER_SERIAL)
+#pragma omp parallel for schedule(static) if(ranges.size() > 1)
+#endif
+        for (size_t chunk = 0; chunk < ranges.size(); ++chunk) {
+            Sum value{};
+            for (auto it = ranges[chunk].first; it != ranges[chunk].second; ++it)
+                vecmath::add_assign(value, f(*it));
+            partial[chunk] = value;
+        }
+        Sum result{};
+        for (const auto &value : partial) vecmath::add_assign(result, value);
+        return result;
     }
 
     int load_from_file(std::ifstream& file) {
@@ -356,6 +411,8 @@ template <typename Key, typename T, typename Hash = std::hash<Key>,
 class ContainerVector
 {
 public:
+    template <typename Value>
+    using rebind = ContainerVector<Key, Value, Hash, Pred>;
     using hash_map = std::vector<std::pair<Key, T>>;
 
     using key_type        = Key;

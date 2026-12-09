@@ -5,6 +5,43 @@ This project follows [Semantic Versioning](https://semver.org/) and Git Flow bra
 
 ---
 
+## [v1.2.0] - Unreleased
+
+### Added
+
+* Single-state serial/OpenMP/MPI external PT2 with an optional internal Olsen
+  term. Enabling correction automatically caches diagonals, changing records
+  from `{c,b}` to `{c,b,H_ii}`; disabled runs retain two-column records.
+* More regression tests, benchmarks and convergence plotting tools.
+* Python exposure of correction.
+* CI coverage for the compiled module.
+
+### Changed
+
+* RHF FCIDUMP integrals use eightfold-symmetric packed spatial storage.
+  RHF double-excitation tables share equivalent spin channels.
+  Construction uses parallel sorting. UHF remains sparse.
+* Improve FCIDUMP parsing performance, robustness, and compatibility.
+* Cached diagonals are reused whenever possible.
+* Ensure accurate nnz counts, capacity checks, and energy-shift-consistent
+  checkpointing while preserving backward compatibility.
+
+### Compatibility and scope
+
+* Removed the public C++ parsing helpers `Fcidump::read_parameter()` and
+  `Fcidump::read_parameters()`.
+* Removed the top-level `perturbation` entry and final Hc reconstruction.
+  Use `solver.cdfci.energy_correction.external=true` (or the MPI equivalent),
+  with `internal` selecting the optional Olsen term. Results use stored Hc;
+  `Result.energy` remains variational.
+* OptOrbFCI requires both `rdm.compute_1RDM=true` and `rdm.compute_2RDM=true`,
+  with `rdm.spin_seperate=false`. Nonzero `optimal_orbitals.init_iteration`
+  is rejected because OptOrbFCI resume is not implemented.
+* MPI supports correction, but doesn't support RDMs and wavefunction save/load
+  yet.
+
+---
+
 ## [v1.1.0] - 2026-12-01
 
 ### Added

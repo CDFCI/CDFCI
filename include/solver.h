@@ -21,9 +21,11 @@
 #include "hamiltonian.h"
 #include "solver_common.h"
 #include "wavefunction.h"
+#include "perturbation.h"
 #include <chrono>
 #include <iomanip>
 #include <memory>
+#include <utility>
 
 /**
  * @brief Coordinate Descent Full Configuration Interaction (CDFCI) Solver Framework.
@@ -80,6 +82,9 @@ public:
                   {"recalculate_z_on_load", false},
                   {"save_configuration", false},
                   {"save_configuration_location", "./wavefunction.out"},
+                  {"energy_correction", {{"external", false},
+                                         {"internal", false},
+                                         {"store_history", false}}},
                   {"verbose", 2}};
 
     size_t num_iter;                         ///< Total number of coordinate descent iterations to perform.
@@ -101,8 +106,12 @@ public:
     NumericalType stopping_dx_threshold;       ///< Threshold for convergence of accumulated coordinate updates.
 
     // Results
+    det_type energy_correction_hf;
     NumericalType ground_state_energy; ///< Best energy found at convergence.
     size_t iterations;                ///< Total iterations performed.
+    std::vector<NumericalType> energy_history; ///< Variational energy at each report.
+    size_t hamiltonian_columns = 0; ///< Number of determinant columns generated.
+    std::vector<size_t> hamiltonian_columns_history; ///< Cumulative column work at each report.
     std::vector<size_t> x_size_history; ///< History of x wavefunction sizes at each report interval.
     std::vector<size_t> z_size_history; ///< History of z wavefunction sizes at each report interval.
     std::vector<double> time_history;    ///< History of iteration times at
@@ -111,6 +120,15 @@ public:
 
     bool shifted = false; ///< Whether the Hamiltonian has been shifted.
     NumericalType shift_value = 0.0; ///< Value of the energy shift applied to the Hamiltonian.
+
+    bool energy_correction_enabled = false;
+    bool energy_correction_olsen = false;
+    bool energy_correction_store_history = false;
+    EnergyCorrectionResult last_energy_correction;
+    std::vector<EnergyCorrectionResult> energy_correction_history;
+    double energy_correction_seconds = 0.0;
+    size_t energy_correction_evaluations = 0;
+    bool converged = false;
 
     static std::unique_ptr<Solver<H, W>> init(Option &option);
 
@@ -134,12 +152,59 @@ public:
         stopping_dx_damping_factor = opt["stopping_dx_damping_factor"];
         stopping_dx_threshold      = opt["stopping_dx_threshold"];
         verbose                    = opt["verbose"];
+        const auto &pe = opt.at("energy_correction");
+        energy_correction_enabled = pe.at("external").template get<bool>();
+        energy_correction_olsen = pe.value("internal", false);
+        energy_correction_store_history = pe.at("store_history").template get<bool>();
+        if (energy_correction_active() && (W::NSTATES_val != 1 || !W::cache_hii))
+            throw std::invalid_argument("energy_correction requires single-state CDFCI with cached H_ii");
+    }
+
+    bool energy_correction_active() const
+    {
+        return energy_correction_enabled;
+    }
+
+    void record_energy_correction(const H &h, W &wf, size_t iteration,
+                                  double initialization_seconds = 0.0)
+    {
+        if constexpr (W::NSTATES_val == 1 && W::cache_hii) {
+            const auto start = std::chrono::steady_clock::now();
+            auto pe = compute_energy_correction(wf, energy_correction_hf, energy_correction_olsen);
+            pe.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() +
+                         initialization_seconds;
+            pe.iteration = iteration;
+            pe.compressed_z = z_threshold > 0;
+            // H's diagonal and stored z use the same shifted energy origin.
+            pe.variational_energy += h.get_shift();
+            pe.corrected_energy += h.get_shift();
+            energy_correction_seconds += pe.seconds;
+            ++energy_correction_evaluations;
+            last_energy_correction = pe;
+            if (energy_correction_store_history) energy_correction_history.push_back(pe);
+        }
+    }
+
+    std::array<NumericalType, 3>
+    energy_correction_output(size_t iteration) const
+    {
+        // The correction columns remain present for stable, machine-readable output.
+        // A disabled estimator (or a report without a matching snapshot) is
+        // represented by zeros as requested by the command-line workflow.
+        if (!energy_correction_active() ||
+            last_energy_correction.iteration != iteration)
+            return {0.0, 0.0, 0.0};
+
+        return {last_energy_correction.external_correction,
+                last_energy_correction.internal_correction,
+                last_energy_correction.corrected_energy};
     }
 
     void validate_option()
     {
         if (coord_pick_threads < 0)
             throw std::invalid_argument("solver.coordinate_pick_threads must be nonnegative.");
+
         if (report_interval < 1)
         {
             throw std::invalid_argument("solver.report_interval (" +
@@ -223,8 +288,24 @@ public:
 
     void output_header() const
     {
+        if (!energy_correction_active()) {
+            if (verbose > 0)
+                cdfci_solver::write_iteration_header(std::cout, "|H_i|_0");
+            return;
+        }
         if (verbose > 0)
-            cdfci_solver::write_iteration_header(std::cout, "|H_i|_0");
+        {
+            std::cout << std::setw(13) << std::left << "Iteration";
+            std::cout << std::setw(18) << std::right << "Energy";
+            std::cout << std::setw(20) << "PT2";
+            std::cout << std::setw(20) << "Olsen";
+            std::cout << std::setw(20) << "Ecorr";
+            std::cout << std::setw(18) << "dx";
+            std::cout << std::setw(15) << "|x|_0";
+            std::cout << std::setw(15) << "|z|_0";
+            std::cout << std::setw(10) << "Time";
+            std::cout << std::endl;
+        }
     }
 
     virtual void output_line(size_t iteration,
@@ -254,19 +335,34 @@ public:
               W                      &vec_xz,
               NumericalType           z_threshold_)
     {
-        size_t    iterations;
+        size_t    iterations = 0;
         data_type energy;
 
+        last_energy_correction = EnergyCorrectionResult{};
+        energy_correction_history.clear();
+        energy_correction_seconds = 0.0;
+        energy_correction_evaluations = 0;
+        energy_history.clear();
+        hamiltonian_columns = 0;
+        hamiltonian_columns_history.clear();
+        x_size_history.clear();
+        z_size_history.clear();
+        time_history.clear();
+
         typename H::Column column;
-        size_t             last_xz_size = 0;
+        size_t             last_table_size = 0;
 
         Timer timer;
-        auto  time_start = std::chrono::high_resolution_clock::now();
+        auto  time_start = std::chrono::steady_clock::now();
 
         // Initialize sub_xz
         wff_type sub_xz;
+        NumericalType dx_accumulated = get_default_dx_accumulated();
+        converged = false;
         if (vec_xz.size() == 0)
+        {
             initialize(h, vec_xz, sub_xz);
+        }
         else {
             // Copy everything in vec_xz to sub_xz
             auto move_wff_functor = [&](const auto& val) {
@@ -275,9 +371,17 @@ public:
             vec_xz.loop(move_wff_functor);
         }
 
+        // A reused solver or a threshold retry may receive an already shifted H.
+        shift_value = h.get_shift();
+        shifted = shift_value != 0;
+
         // Checking the inital energy is negative, see Appendix A of paper MCDFCI
 
         NumericalType curr_var_energy = vecmath::index(vec_xz.get_variational_energy(), 0);
+        if (vec_xz.size() == 0 && sub_xz.size() != 0) {
+            if constexpr (W::cache_hii) curr_var_energy = sub_xz.begin()->second[2];
+            else curr_var_energy = h.get_diagonal(sub_xz.begin()->first);
+        }
         if (curr_var_energy > 0) {
             std::cout << "Warning: The initial variational energy is positive: "
                       << std::scientific << std::setprecision(6)
@@ -285,21 +389,55 @@ public:
             std::cout << "Doing a shift to the Hamiltonian (invisible to user)."
                       << std::endl;
             shifted = true;
-            shift_value = curr_var_energy + 1.0;
+            const NumericalType additional_shift = curr_var_energy + 1.0;
+            shift_value += additional_shift;
             h.apply_shift(shift_value);
+            vec_xz.apply_energy_shift(additional_shift);
+            for (auto &entry : sub_xz) {
+                add_assign_second_half(entry.second,
+                    multiply(slice_first_half(entry.second), -additional_shift));
+                if constexpr (W::cache_hii) entry.second[2] -= additional_shift;
+            }
         }
 
+        double energy_correction_initialization_seconds = 0.0;
+        bool energy_correction_initialization_pending = false;
+        auto initialize_energy_correction = [&]() {
+            energy_correction_hf = h.get_hartree_fock();
+            const auto start = std::chrono::steady_clock::now();
+            vec_xz.cache_diagonals(h);
+            energy_correction_initialization_seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            energy_correction_initialization_pending = true;
+        };
+        if (energy_correction_active()) initialize_energy_correction();
+        if constexpr (W::cache_hii) {
+            if (!energy_correction_active()) vec_xz.cache_diagonals(h);
+            // Loaded candidates may have an unset diagonal. Reuse the main
+            // table's cache, which already follows the current energy origin.
+            for (auto &entry : sub_xz)
+                if (std::isnan(entry.second[2]))
+                    entry.second[2] = vec_xz.get_diagonal(h, entry.first);
+        }
+        auto record_current_energy_correction = [&](size_t at_iteration) {
+            const double initialization_seconds = energy_correction_initialization_pending
+                ? energy_correction_initialization_seconds : 0.0;
+            record_energy_correction(h, vec_xz, at_iteration, initialization_seconds);
+            energy_correction_initialization_pending = false;
+        };
+
         // Initialize stopping criterion
-        NumericalType dx_accumulated = get_default_dx_accumulated();
         bool early_stop = false;
 
         output_header();
 
-        for (auto i = 0; i < num_iter / report_interval; ++i)
+        while (!early_stop && iterations < num_iter)
         {
-            for (auto j = 0; j < report_interval; ++j)
+            const size_t iterations_in_batch =
+                std::min(report_interval, num_iter - iterations);
+            for (size_t j = 0; j < iterations_in_batch; ++j)
             {
-                iterations = i * report_interval + j + 1;
+                ++iterations;
 
                 // Coordinate Pick
                 // det_picked : wff<{det, {x, z}}>
@@ -315,6 +453,7 @@ public:
                 timer.measure("Coordinate Pick", [&]()
                               { det_picked = coord_pick(vec_xz, sub_xz, num_coordinates,
                                                         pick_threads); });
+                hamiltonian_columns += det_picked.size();
 
                 // Coordinate Update
                 ScaleFactorType scale_factor;
@@ -332,10 +471,12 @@ public:
                               { vec_xz.compute_variational_energy(); });
 
                 // Update the stopping criterion
-                if (check_convergence(vec_xz, dx_accumulated, det_picked)) {
-                    early_stop = true;
-                    break;
-                }
+                early_stop = check_convergence(vec_xz, dx_accumulated, det_picked);
+                if (early_stop) converged = true;
+                if (energy_correction_active() &&
+                    (iterations % report_interval == 0 || early_stop || iterations == num_iter))
+                    record_current_energy_correction(iterations);
+                if (early_stop) break;
 
                 // Check overflow to prevent the container to expand automatically
                 vec_xz.check_overflow();
@@ -345,11 +486,11 @@ public:
             auto xz_size = vec_xz.size_z();
             auto x_size  = vec_xz.size_x();
 
-            auto time_end = std::chrono::high_resolution_clock::now();
+            auto time_end = std::chrono::steady_clock::now();
             std::chrono::duration<double> time_elpse = time_end - time_start;
 
             // Output
-            output_line((i + 1) * report_interval,
+            output_line(iterations,
                         energy,
                         dx_accumulated,
                         x_size,
@@ -362,16 +503,20 @@ public:
             // Auto adjust z_threshold
             if (z_threshold_search)
             {
+                const size_t table_size = vec_xz.size();
+                const size_t growth = table_size > last_table_size ? table_size - last_table_size : 0;
                 auto inc_ratio =
-                    1000.0 * (xz_size - last_xz_size) / sub_xz.size() / report_interval;
+                    1000.0 * growth / std::max<size_t>(1, sub_xz.size()) / iterations_in_batch;
                 if ((inc_ratio >= 1) &&
-                    (xz_size > 0.9 * vec_xz.max_load_factor() * vec_xz.capacity()))
+                    (table_size > 0.9 * vec_xz.max_load_factor() * vec_xz.capacity()))
                 {
                     return -1;
                 }
             }
-            last_xz_size = vec_xz.size_z();
+            last_table_size = vec_xz.size();
         }
+        if (energy_correction_active() && last_energy_correction.iteration != iterations)
+            record_current_energy_correction(iterations);
         output_final(vec_xz, iterations);
         timer.print_results();
 
@@ -403,6 +548,8 @@ public:
                     if (load_status != 0) {
                         return load_status;
                     }
+                    // Checkpoints use the unshifted origin, including on retry.
+                    vec_xz.apply_energy_shift(h.get_shift());
                 } else
                     vec_xz.clear();
             }
@@ -427,12 +574,16 @@ public:
             if (load_status != 0) {
                 return load_status;
             }
+            vec_xz.apply_energy_shift(h.get_shift());
             if (opt["recalculate_z_on_load"]) {
                 wff_type my_wff, sub_xz;
-                auto move_wff_functor = [&](const auto& val) {
-                    my_wff.push_back(val.first, val.second);
-                };
-                vec_xz.loop(move_wff_functor);
+                if constexpr (W::NSTATES_val == 1) {
+                    my_wff = vec_xz.variational_coefficient_fragment();
+                } else {
+                    vec_xz.loop([&](const auto &val) {
+                        my_wff.push_back(val.first, val.second);
+                    });
+                }
                 vec_xz.clear();
                 vec_xz.update_coordinate(my_wff, h, sub_xz,
                                          opt["z_threshold"]);
@@ -445,7 +596,9 @@ public:
         }
         int result = solve(h, *coord_pick, *coord_update, vec_xz);
         if (opt["save_configuration"]) {
-            vec_xz.dump_wavefunction(opt["save_configuration_location"]);
+            const int save_status =
+                vec_xz.dump_wavefunction(opt["save_configuration_location"], h.get_shift());
+            if (save_status != 0) return save_status;
         }
         return result;
     }
@@ -505,6 +658,8 @@ public:
     {
         // Get reference determinant
         det_type hf = get_ref_det(h);
+        NumericalType reference_diagonal = 0;
+        if constexpr (W::cache_hii) reference_diagonal = h.get_diagonal(hf);
 
         // Print information
         if (this->verbose > 0)
@@ -518,12 +673,14 @@ public:
             }
             std::cout << std::endl;
             std::cout << "Reference energy: " << std::fixed << std::setprecision(10)
-                    << h.get_diagonal(hf) << std::endl
+                    << (W::cache_hii ? reference_diagonal : h.get_diagonal(hf)) << std::endl
                     << std::endl;
         }
 
         // Initialize sub_xz
-        sub_xz.push_back(hf, {0.0, 0.0});
+        typename W::mapped_type reference{};
+        if constexpr (W::cache_hii) reference[2] = reference_diagonal;
+        sub_xz.push_back(hf, reference);
     }
 
     det_type get_ref_det(H &h) const
@@ -586,16 +743,44 @@ public:
                      size_t H_i_size,
                      double time)
     {
-        if (this->verbose == 0) return;
-
-        cdfci_solver::write_iteration_line(
-            std::cout, iteration,
-            vecmath::index(energy, 0) + (this->shifted ? this->shift_value : 0.0),
-            dx, x_size, z_size, H_i_size, time);
-
+        NumericalType reported_energy = vecmath::index(energy, 0);
+        if (this->shifted) reported_energy += this->shift_value;
+        this->energy_history.push_back(reported_energy);
+        this->hamiltonian_columns_history.push_back(this->hamiltonian_columns);
         this->x_size_history.push_back(x_size);
         this->z_size_history.push_back(z_size);
         this->time_history.push_back(time);
+
+        if (this->verbose == 0) return;
+
+        if (!this->energy_correction_active()) {
+            cdfci_solver::write_iteration_line(
+                std::cout, iteration, reported_energy, dx, x_size, z_size, H_i_size, time);
+            return;
+        }
+        std::cout << std::setw(13) << std::left << iteration;
+        if (this->shifted) {
+            std::cout << std::setw(18) << std::right << std::fixed
+                      << std::setprecision(10) << vecmath::index(energy, 0) + this->shift_value;
+        } else {
+            std::cout << std::setw(18) << std::right << std::fixed
+                      << std::setprecision(10) << vecmath::index(energy, 0);
+        }
+        const auto correction = this->energy_correction_output(iteration);
+        std::cout << std::setw(20) << std::scientific
+                  << std::setprecision(10) << correction[0];
+        std::cout << std::setw(20) << std::scientific
+                  << std::setprecision(10) << correction[1];
+        std::cout << std::setw(20) << std::fixed
+                  << std::setprecision(10) << correction[2];
+        std::cout << std::setw(18) << std::scientific
+                  << std::setprecision(4)  << dx;
+        std::cout << std::setw(15) << x_size;
+        std::cout << std::setw(15) << z_size;
+        std::cout << std::setw(10) << std::fixed
+                    << std::setprecision(2) << time;
+        std::cout << std::endl;
+
     }
 
     void output_final(const W &vec_xz, size_t iterations)
@@ -603,8 +788,6 @@ public:
         // Store the final computed energy in the Solver class.
         this->ground_state_energy = vecmath::index(vec_xz.get_variational_energy(), 0);
         this->iterations = iterations;
-        if (this->verbose == 0) return;
-
         if (this->shifted) {
             this->ground_state_energy += this->shift_value;
         }
@@ -617,9 +800,18 @@ public:
         Result result;
         result.energy = this->ground_state_energy;
         result.iterations = this->iterations;
+        result.report_interval = this->report_interval;
+        result.energy_history = this->energy_history;
+        result.hamiltonian_columns = this->hamiltonian_columns;
+        result.hamiltonian_columns_history = this->hamiltonian_columns_history;
         result.x_size_history = this->x_size_history;
         result.z_size_history = this->z_size_history;
         result.time_history = this->time_history;
+        result.energy_correction = this->last_energy_correction;
+        result.energy_correction_history = this->energy_correction_history;
+        result.energy_correction_seconds = this->energy_correction_seconds;
+        result.energy_correction_evaluations = this->energy_correction_evaluations;
+        result.converged = this->converged;
         return result;
     }
 };
@@ -786,6 +978,7 @@ public:
         Result result;
         result.energy = this->ground_state_energy;
         result.state_energies = state_energies;
+        result.converged = this->converged;
         result.iterations = this->iterations;
         result.x_size_history = this->x_size_history;
         result.z_size_history = this->z_size_history;

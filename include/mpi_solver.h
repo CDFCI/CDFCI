@@ -14,6 +14,7 @@
 #include "option.h"
 #include "wavefunction.h"
 #include "solver_common.h"
+#include "perturbation.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -281,6 +282,9 @@ public:
                   {"recalculate_z_on_load", false},
                   {"save_configuration", false},
                   {"save_configuration_location", "./wavefunction.out"},
+                  {"energy_correction", {{"external", false},
+                                         {"internal", false},
+                                         {"store_history", false}}},
                   {"verbose", 2}};
 
     size_t num_iter = 10;
@@ -297,6 +301,20 @@ public:
     NumericalType stopping_dx_damping_factor = 0.0;
     NumericalType stopping_dx_threshold = 1e-10;
     int verbose = 2;
+
+    det_type energy_correction_hf;
+    double energy_correction_hf_diagonal = 0;
+    bool energy_correction_enabled = false;
+    bool energy_correction_olsen = false;
+    bool energy_correction_store_history = false;
+    EnergyCorrectionResult last_energy_correction;
+    std::vector<EnergyCorrectionResult> energy_correction_history;
+    double energy_correction_seconds = 0;
+    size_t energy_correction_evaluations = 0;
+    bool converged = false;
+    std::vector<double> energy_history;
+    size_t hamiltonian_columns = 0; // Global selected columns, counted once per coordinate.
+    std::vector<size_t> hamiltonian_columns_history;
 
     NumericalType ground_state_energy = 0.0;
     size_t iterations = 0;
@@ -342,6 +360,12 @@ public:
         stopping_dx_damping_factor = opt["stopping_dx_damping_factor"];
         stopping_dx_threshold = opt["stopping_dx_threshold"];
         verbose = opt["verbose"];
+        const auto &correction = opt.at("energy_correction");
+        energy_correction_enabled = correction.at("external").get<bool>();
+        energy_correction_olsen = correction.at("internal").get<bool>();
+        energy_correction_store_history = correction.at("store_history").get<bool>();
+        if (energy_correction_enabled != W::cache_hii)
+            throw std::invalid_argument("MPI record type must match energy_correction.external");
 
         coord_pick_str = opt.value("coordinate_pick", std::string("auto"));
         coord_pick_threads = opt.value("coordinate_pick_threads", 0);
@@ -403,10 +427,37 @@ public:
 
     W solve(H &h)
     {
+        last_energy_correction = {};
+        energy_correction_history.clear();
+        energy_correction_seconds = 0;
+        energy_correction_evaluations = 0;
+        converged = false;
+        iterations = 0;
+        energy_history.clear();
+        hamiltonian_columns = 0;
+        hamiltonian_columns_history.clear();
+        x_size_history.clear();
+        z_size_history.clear();
+        time_history.clear();
         W local_wf(max_wavefunction_size, max_load_factor);
         local_wf.num_states = 1;
 
         det_type hf = get_ref_det(h);
+        double reference_diagonal = 0;
+        if constexpr (W::cache_hii) {
+            const int hf_owner = cdfci_mpi::owner(hf, mpi_size);
+            if (mpi_rank == hf_owner) {
+                local_wf.local_add_x(hf, 0.0);
+                reference_diagonal = local_wf.get_diagonal(h, hf);
+            }
+            cdfci_mpi::check(MPI_Bcast(&reference_diagonal, 1, MPI_DOUBLE, hf_owner, comm),
+                             "MPI_Bcast reference diagonal");
+        }
+        if (energy_correction_enabled) {
+            energy_correction_hf = ref_det_occ.empty() ? hf : h.get_hartree_fock();
+            energy_correction_hf_diagonal = key_equal{}(energy_correction_hf, hf)
+                ? reference_diagonal : h.get_diagonal(energy_correction_hf);
+        }
         std::vector<det_type> local_candidates;
         if (cdfci_mpi::owner(hf, mpi_size) == mpi_rank)
             local_candidates.push_back(hf);
@@ -455,7 +506,7 @@ public:
                 std::cout << orb << "  ";
             std::cout << std::endl;
             std::cout << "Reference energy: " << std::fixed << std::setprecision(10)
-                      << h.get_diagonal(hf) << std::endl
+                      << (W::cache_hii ? reference_diagonal : h.get_diagonal(hf)) << std::endl
                       << std::endl;
         }
 
@@ -488,11 +539,13 @@ public:
 
         output_header();
 
-        for (size_t outer = 0; outer < num_iter / report_interval; ++outer)
+        while (!early_stop && iterations < num_iter)
         {
-            for (size_t inner = 0; inner < report_interval; ++inner)
+            const size_t iterations_in_batch =
+                std::min(report_interval, num_iter - iterations);
+            for (size_t inner = 0; inner < iterations_in_batch; ++inner)
             {
-                iterations = outer * report_interval + inner + 1;
+                ++iterations;
 
                 std::vector<cdfci_mpi::Candidate<det_type>> local_top;
                 timer.measure(MPITimerLabel::SelectLocal, [&]() {
@@ -514,10 +567,14 @@ public:
                     break;
                 }
 
+                // selected is identical on every rank. Do not sum this count
+                // across ranks or OpenMP workers that enumerate column pieces.
+                hamiltonian_columns += selected.size();
                 std::vector<double> x_I;
                 std::vector<double> z_I;
+                std::vector<double> diagonal_I;
                 timer.measure(MPITimerLabel::GetSelected, [&]() {
-                    get_selected_values(local_wf, selected, x_I, z_I);
+                    get_selected_values(h, local_wf, selected, x_I, z_I, diagonal_I);
                 });
 
                 std::vector<double> delta_x_I(selected.size(), 0.0);
@@ -526,7 +583,7 @@ public:
                 timer.measure(MPITimerLabel::BlockSolve, [&]() {
                     if (mpi_rank == root)
                     {
-                        H_II = CoordinateUpdate<H, W>::build_hii(h, selected);
+                        H_II = CoordinateUpdate<H, W>::build_hii(h, selected, W::cache_hii ? &diagonal_I : nullptr);
                         // Reuse the serial coordinate-update strategy. local_wf
                         // holds the synchronized global xx and xz scalars.
                         det_picked.clear();
@@ -535,6 +592,7 @@ public:
                         for (size_t p = 0; p < selected.size(); ++p)
                         {
                             mapped_type value = {x_I[p], z_I[p]};
+                            if constexpr (W::cache_hii) value[2] = diagonal_I[p];
                             det_picked.push_back(selected[p], value);
                         }
                         new_scale = static_cast<double>(
@@ -567,7 +625,7 @@ public:
 
                 // Send H[j,p] to j's owner for z[j] += H[j,p] * dx[p].
                 timer.measure(MPITimerLabel::Enum, [&]() {
-                    column_send_packer.pack(h, selected, column_send_buffers, thread_send_buffers);
+                    column_send_packer.pack(h, selected, column_send_buffers, thread_send_buffers, W::cache_hii ? &diagonal_I : nullptr);
                 });
                 unsigned long long local_send_bytes = 0;
                 if (omp_threads > 1)
@@ -664,6 +722,7 @@ public:
 
                 if (check_convergence(delta_x_I, scale, dx_accumulated))
                 {
+                    converged = true;
                     early_stop = true;
                     break;
                 }
@@ -680,6 +739,8 @@ public:
             auto global_candidate_size = cdfci_mpi::allreduce_sum_ull(
                 static_cast<unsigned long long>(local_candidates.size()), comm);
 
+            if (energy_correction_enabled)
+                record_energy_correction(h, local_wf, xx, xz);
             auto time_end = std::chrono::high_resolution_clock::now();
             std::chrono::duration<double> time_elapsed = time_end - time_start;
 
@@ -711,10 +772,62 @@ public:
         result.x_size_history = x_size_history;
         result.z_size_history = z_size_history;
         result.time_history = time_history;
+        result.report_interval = report_interval;
+        result.energy_history = energy_history;
+        result.hamiltonian_columns = hamiltonian_columns;
+        result.hamiltonian_columns_history = hamiltonian_columns_history;
+        result.energy_correction = last_energy_correction;
+        result.energy_correction_history = energy_correction_history;
+        result.energy_correction_seconds = energy_correction_seconds;
+        result.energy_correction_evaluations = energy_correction_evaluations;
+        result.converged = converged;
         return result;
     }
 
 private:
+    void record_energy_correction(const H &h, W &wf, double norm, double product)
+    {
+        if constexpr (W::cache_hii) {
+            const auto start = std::chrono::steady_clock::now();
+            // MPI updates create ordinary {c,b} entries with H_ii unset.
+            // Fill only missing diagonals; existing rows retain their cache.
+            wf.cache_diagonals(h, true);
+            const auto &hf = energy_correction_hf;
+            std::array<double, 2> hf_values{};
+            if (energy_correction_olsen) {
+                const int hf_rank = cdfci_mpi::owner(hf, mpi_size);
+                if (mpi_rank == hf_rank) {
+                    const auto value = wf.local_get_value_or_zero(hf);
+                    hf_values = {value[0], value[1]};
+                }
+                cdfci_mpi::check(MPI_Bcast(hf_values.data(), 2, MPI_DOUBLE, hf_rank, comm),
+                                 "MPI_Bcast HF coefficients");
+            }
+            const double energy = product / norm;
+            const auto local = energy_correction_sums(
+                wf, energy, hf, hf_values[0], hf_values[1], energy_correction_olsen);
+            std::array<double, 5> global{};
+            // PT2-only sends just its single sum. Olsen additionally needs A/B/C
+            // and the internal residual norm. MPI runs outside OpenMP regions.
+            const int offset = energy_correction_olsen ? 0 : 4;
+            cdfci_mpi::check(MPI_Allreduce(local.data() + offset, global.data() + offset,
+                                          5 - offset, MPI_DOUBLE, MPI_SUM, comm),
+                             "MPI_Allreduce energy correction");
+            const double hp = energy_correction_hf_diagonal;
+            auto correction = finish_energy_correction(
+                norm, energy, hf_values[0], hp, global, energy_correction_olsen);
+            correction.iteration = iterations;
+            correction.compressed_z = z_threshold > 0;
+            correction.seconds = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - start).count();
+            last_energy_correction = correction;
+            energy_correction_seconds += correction.seconds;
+            ++energy_correction_evaluations;
+            if (energy_correction_store_history)
+                energy_correction_history.push_back(correction);
+        }
+    }
+
     void configure_openmp_runtime()
     {
 #ifdef _OPENMP
@@ -792,12 +905,13 @@ private:
         return result;
     }
 
-    void get_selected_values(const W &local_wf,
+    void get_selected_values(const H &h, W &local_wf,
                              const std::vector<det_type> &selected,
                              std::vector<double> &x_I,
-                             std::vector<double> &z_I) const
+                             std::vector<double> &z_I,
+                             std::vector<double> &diagonal_I) const
     {
-        std::vector<double> local(2 * selected.size(), 0.0);
+        std::vector<double> local((W::cache_hii ? 3 : 2) * selected.size(), 0.0);
         for (size_t p = 0; p < selected.size(); ++p)
         {
             if (cdfci_mpi::owner(selected[p], mpi_size) == mpi_rank)
@@ -805,16 +919,20 @@ private:
                 mapped_type value = local_wf.local_get_value_or_zero(selected[p]);
                 local[p] = value[0];
                 local[p + selected.size()] = value[1];
+                if constexpr (W::cache_hii)
+                    local[p + 2 * selected.size()] = local_wf.get_diagonal(h, selected[p]);
             }
         }
         std::vector<double> global;
         cdfci_mpi::allreduce_sum(local, global, comm);
         x_I.assign(selected.size(), 0.0);
         z_I.assign(selected.size(), 0.0);
+        if constexpr (W::cache_hii) diagonal_I.resize(selected.size());
         for (size_t p = 0; p < selected.size(); ++p)
         {
             x_I[p] = global[p];
             z_I[p] = global[p + selected.size()];
+            if constexpr (W::cache_hii) diagonal_I[p] = global[p + 2 * selected.size()];
         }
     }
 
@@ -848,7 +966,7 @@ private:
             return;
 
         // |K| is the global number of candidate determinants kept for the next selection.
-        cdfci_solver::write_iteration_header(std::cout, "|K|");
+        cdfci_solver::write_iteration_header(std::cout, "|K|", energy_correction_enabled);
     }
 
     void output_line(size_t iteration,
@@ -859,6 +977,8 @@ private:
                      size_t candidate_size,
                      double time)
     {
+        energy_history.push_back(energy);
+        hamiltonian_columns_history.push_back(hamiltonian_columns);
         x_size_history.push_back(x_size);
         z_size_history.push_back(z_size);
         time_history.push_back(time);
@@ -866,9 +986,13 @@ private:
         if (verbose == 0 || !cdfci_mpi::is_io_root(comm, root))
             return;
 
+        const std::array<double, 3> correction{
+            last_energy_correction.external_correction,
+            last_energy_correction.internal_correction,
+            last_energy_correction.corrected_energy};
         cdfci_solver::write_iteration_line(
             std::cout, iteration, energy, dx, x_size, z_size,
-            candidate_size, time);
+            candidate_size, time, energy_correction_enabled ? &correction : nullptr);
     }
 
     void output_final(double energy, size_t iterations_)

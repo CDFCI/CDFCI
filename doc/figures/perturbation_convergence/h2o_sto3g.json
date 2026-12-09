@@ -1,0 +1,27 @@
+{
+  "fci_energy": -75.01264711899282,
+  "runs": [
+    {
+      "converged": true,
+      "corrected_energy": -75.01264711899287,
+      "iterations": 886,
+      "mode": "raw",
+      "variational_energy": -75.01264711899287
+    },
+    {
+      "converged": true,
+      "corrected_energy": -75.01264711899287,
+      "iterations": 886,
+      "mode": "pt2",
+      "variational_energy": -75.01264711899287
+    },
+    {
+      "converged": true,
+      "corrected_energy": -75.01264711899287,
+      "iterations": 886,
+      "mode": "pt2_olsen",
+      "variational_energy": -75.01264711899287
+    }
+  ],
+  "system": "h2o_sto3g"
+}

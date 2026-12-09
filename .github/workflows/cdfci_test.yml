@@ -2,56 +2,153 @@ name: CDFCI Test
 
 on:
   push:
-    branches: [ "master" ]
+    branches: [ "develop", "master" ]
     tags: [ "v*" ]
   pull_request:
-    branches: [ "master" ]
+    branches: [ "develop", "master" ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_COMPILERCHECK: content
+  CCACHE_MAXSIZE: 1G
 
 jobs:
-  examples:
+  linux-build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - name: Install GCC 11
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
         run: |
           sudo apt update
-          sudo apt install -y g++-11
-          sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-11 100
-      - name: Build and Test
+          sudo apt install -y g++-11 ccache ninja-build
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-gcc11-ccache-v1-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-gcc11-ccache-v1-${{ github.job }}-
+            ${{ runner.os }}-${{ runner.arch }}-gcc11-ccache-v1-
+      - name: Configure
         run: |
-          g++ --version
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
-          cmake --build build --target examples --parallel 2
+          g++-11 --version
+          ccache --zero-stats
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-11 -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DCDFCI_BUILD_BENCHMARKS=ON -DCDFCI_BUILD_PYTHON=ON
+      - name: Build once for regressions, examples, and release
+        run: cmake --build build --parallel 2
+      - name: Prepare reusable binaries
+        run: |
+          cmake --install build --prefix release
+          tar -czf linux-binaries.tar.gz -C release .
+          test_paths=(bin python)
+          for dependency in eigen pybind11; do
+            if [[ -d "build/_deps/${dependency}-src" ]]; then
+              test_paths+=("_deps/${dependency}-src")
+            fi
+          done
+          tar -czf linux-test-binaries.tar.gz -C build "${test_paths[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-binaries
+          path: linux-binaries.tar.gz
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-test-binaries
+          path: linux-test-binaries.tar.gz
+          retention-days: 1
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache --show-stats
 
   regression-test:
+    needs: linux-build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - name: Install GCC 11
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-test-binaries
+      - name: Configure tests against the prebuilt binaries
         run: |
-          sudo apt update
-          sudo apt install -y g++-11
-          sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-11 100
-      - name: Build and Test
+          mkdir -p build
+          tar -xzf linux-test-binaries.tar.gz -C build
+          cmake_args=(-DCMAKE_BUILD_TYPE=Release -DCDFCI_BUILD_BENCHMARKS=ON -DCDFCI_BUILD_PYTHON=ON)
+          for dependency in eigen pybind11; do
+            if [[ -d "build/_deps/${dependency}-src" ]]; then
+              cmake_args+=("-DFETCHCONTENT_SOURCE_DIR_${dependency^^}=$PWD/build/_deps/${dependency}-src")
+            fi
+          done
+          cmake -S . -B build "${cmake_args[@]}"
+      - name: Unit, frontend, and correction tests
+        run: ctest --test-dir build -LE molecular_regression --parallel 2 --output-on-failure --output-log "$PWD/build/core-tests.log"
+      - name: Full molecular regressions
+        run: ctest --test-dir build -L molecular_regression --parallel 2 --output-on-failure --output-log "$PWD/build/molecular-tests.log"
+      - name: Test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-test-logs
+          path: build/*-tests.log
+          if-no-files-found: ignore
+
+  examples:
+    needs: linux-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-binaries
+      - name: Extract shared binaries
         run: |
-          g++ --version
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --parallel 2
-          ctest --test-dir build --output-on-failure
+          mkdir -p release
+          tar -xzf linux-binaries.tar.gz -C release
+      - name: Run examples without rebuilding
+        working-directory: examples
+        env:
+          CDFCI_BIN_DIR: ${{ github.workspace }}/release/bin
+        run: bash ./run_all.sh
 
   mpi-regression-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install MPI
+      - name: Install build dependencies and MPI
         run: |
           sudo apt update
-          sudo apt install -y libopenmpi-dev openmpi-bin
-      - name: Build and test MPI solver
+          sudo apt install -y g++-11 ccache ninja-build libopenmpi-dev openmpi-bin
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-gcc11-ccache-v1-${{ github.job }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-gcc11-ccache-v1-${{ github.job }}-
+            ${{ runner.os }}-${{ runner.arch }}-gcc11-ccache-v1-
+      - name: Configure MPI
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCDFCI_ENABLE_MPI=ON -DMPIEXEC_PREFLAGS=--oversubscribe
-          cmake --build build --target cdfci cdfci_mpi cdfci_mpi_serial --parallel 2
-          ctest --test-dir build -L mpi --output-on-failure
+          ccache --zero-stats
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-11 -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DCDFCI_ENABLE_MPI=ON -DMPIEXEC_PREFLAGS=--oversubscribe
+      - name: Build MPI targets
+        run: cmake --build build --target cdfci cdfci_mpi cdfci_mpi_serial cdfci_mpi_result_test --parallel 2
+      - name: MPI regressions
+        run: ctest --test-dir build -L mpi --output-on-failure --output-log "$PWD/build/mpi-tests.log"
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache --show-stats
+      - name: Test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mpi-test-logs
+          path: build/*-tests.log
+          if-no-files-found: ignore
 
   macos-arm64-test:
     runs-on: macos-15
@@ -59,35 +156,55 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify ARM64 runner
         run: test "$(uname -m)" = "arm64"
-      - name: Install OpenMP runtime
-        run: brew install libomp
-      - name: Build and Test with Apple Clang
+      - name: Install build dependencies and OpenMP
+        run: brew install libomp ccache ninja
+      - name: Restore compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ${{ runner.os }}-${{ runner.arch }}-appleclang-ccache-v1-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-appleclang-ccache-v1-
+      - name: Configure Apple Clang
         run: |
           clang++ --version
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOpenMP_ROOT="$(brew --prefix libomp)"
-          cmake --build build --parallel 2
-          ctest --test-dir build --output-on-failure
+          ccache --zero-stats
+          cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_BUILD_TYPE=Release -DOpenMP_ROOT="$(brew --prefix libomp)"
+      - name: Build macOS targets
+        run: cmake --build build --parallel 2
+      - name: Unit, frontend, and correction tests
+        run: ctest --test-dir build -LE molecular_regression --parallel 2 --output-on-failure --output-log "$PWD/build/core-tests.log"
+      - name: Full molecular regressions
+        run: ctest --test-dir build -L molecular_regression --parallel 2 --output-on-failure --output-log "$PWD/build/molecular-tests.log"
+      - name: Compiler cache statistics
+        if: always()
+        run: ccache --show-stats
+      - name: Test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-test-logs
+          path: build/*-tests.log
+          if-no-files-found: ignore
 
   release-artifacts:
     if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-build, regression-test]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-      - name: Install GCC 11
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-binaries
+      - name: Package tested binaries without rebuilding
         run: |
-          sudo apt update
-          sudo apt install -y g++-11
-          sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-11 100
-      - name: Build release binaries
-        run: |
-          g++ --version
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
-          cmake --build build --parallel 2
-          cmake --install build --prefix release
-      - name: Package release artifacts
-        run: |
-          cp README.md CHANGELOG.md LICENSE release/
-          tar -czf cdfci-${GITHUB_REF_NAME}-linux-x64.tar.gz -C release .
+          mkdir -p release
+          tar -xzf linux-binaries.tar.gz -C release
+          cp README.md CHANGELOG.md LICENSE PYTHON_INTERFACE_USER_MANUAL.md release/
+          mkdir -p release/doc release/test
+          cp doc/PERTURBATION_zh.md release/doc/
+          cp test/README.md release/test/
+          tar -czf "cdfci-${GITHUB_REF_NAME}-linux-x64.tar.gz" -C release .
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

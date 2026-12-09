@@ -51,10 +51,13 @@ def main():
     parser.add_argument("--coordinates", type=int, required=True)
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--iterations", type=int, default=2000)
+    parser.add_argument("--report-interval", type=int)
     parser.add_argument("--expected-energy", type=float)
     parser.add_argument("--tolerance", type=float, default=1e-7)
     parser.add_argument("--compare-serial", action="store_true")
     parser.add_argument("--expect-error")
+    parser.add_argument("--energy-correction", action="store_true")
+    parser.add_argument("--pt2-only", action="store_true")
     parser.add_argument("--min-nodes", type=int, default=1)
     args = parser.parse_args()
 
@@ -73,7 +76,12 @@ def main():
             "verbose": 1,
         },
     }
+    if args.report_interval is not None:
+        config["solver"]["mpi_cdfci"]["report_interval"] = args.report_interval
+        config["solver"]["mpi_cdfci"]["stopping_dx_threshold"] = 0.0
     config["verbose"] = 2 if args.min_nodes > 1 else 0
+    if args.energy_correction:
+        config["solver"]["mpi_cdfci"]["energy_correction"] = {"external": True, "internal": not args.pt2_only}
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = str(args.threads)
 
@@ -101,6 +109,19 @@ def main():
             return
 
         mpi_energy = energy_from(mpi_result)
+        if args.report_interval is not None:
+            reports = [int(match.group(1)) for line in mpi_result.stdout.splitlines()
+                       if (match := re.match(r"^\s*(\d+)\s+[-+]?\d+\.\d+\s", line))]
+            expected = list(range(args.report_interval, args.iterations, args.report_interval))
+            expected.append(args.iterations)
+            assert reports == expected, (reports, expected, mpi_result.stdout)
+            # Reporting must not change the final iterate, including its tail.
+            one_report = json.loads(json.dumps(config))
+            one_report["solver"]["mpi_cdfci"]["report_interval"] = args.iterations
+            input_path.write_text(json.dumps(one_report))
+            one_report_result = run(command, env, timeout=90)
+            assert abs(mpi_energy - energy_from(one_report_result)) < 1e-10
+            input_path.write_text(json.dumps(config))
         if f"MPI ranks: {args.ranks}" not in mpi_result.stdout:
             raise AssertionError(
                 f"MPI_COMM_WORLD did not report {args.ranks} ranks:\n{mpi_result.stdout}"
@@ -130,6 +151,36 @@ def main():
                 )
                 raise SystemExit(77)
             print(f"OpenMP threads on root rank: {actual_threads}")
+        if args.energy_correction:
+            def correction_from(result):
+                energy_from(result)
+                rows = [line.split() for line in result.stdout.splitlines()
+                        if line.split() and line.split()[0].isdigit()]
+                assert rows, result.stdout
+                values = list(map(float, rows[-1][2:5]))
+                assert len(values) == 3 and all(math.isfinite(v) for v in values), result.stdout
+                return values
+            correction = correction_from(mpi_result)
+            if args.report_interval is not None:
+                reference_correction = correction_from(one_report_result)
+                assert all(abs(a-b) < 1e-9 for a,b in zip(correction, reference_correction))
+            raw = json.loads(json.dumps(config))
+            raw["solver"]["mpi_cdfci"]["energy_correction"]["external"] = False
+            input_path.write_text(json.dumps(raw))
+            baseline = energy_from(run(command, env, timeout=90))
+            assert abs(mpi_energy - baseline) < 1e-10, (mpi_energy, baseline)
+            other = json.loads(json.dumps(config))
+            other["solver"]["mpi_cdfci"]["energy_correction"]["internal"] = args.pt2_only
+            input_path.write_text(json.dumps(other))
+            alternate_result = run(command, env, timeout=90)
+            alternate_energy = energy_from(alternate_result)
+            alternate = correction_from(alternate_result)
+            assert abs(mpi_energy - alternate_energy) < 1e-10
+            assert abs(alternate[2] - (alternate_energy + alternate[0] + alternate[1])) < 3e-9
+            assert abs(correction[0] - alternate[0]) < 1e-10, (correction, alternate)
+            assert (correction if args.pt2_only else alternate)[1] == 0
+            assert abs(correction[2] - (mpi_energy + correction[0] + correction[1])) < 3e-9
+            print(f"MPI correction PT2={correction[0]:.12g}, Olsen={correction[1]:.12g}")
         if args.compare_serial:
             if not args.serial_executable:
                 parser.error("--compare-serial requires --serial-executable")
@@ -139,13 +190,16 @@ def main():
                     "num_iterations": args.iterations,
                     "report_interval": args.iterations,
                     "z_threshold": 0.0,
+                    "energy_correction": {"external": args.energy_correction, "internal": not args.pt2_only},
                     "verbose": 1,
                 },
             }
             input_path.write_text(json.dumps(config))
-            serial_energy = energy_from(
-                run([args.serial_executable, str(input_path)], env, timeout=90)
-            )
+            serial_result = run([args.serial_executable, str(input_path)], env, timeout=90)
+            serial_energy = energy_from(serial_result)
+            if args.energy_correction:
+                serial_correction = correction_from(serial_result)
+                assert all(abs(a-b) < 1e-9 for a,b in zip(correction, serial_correction))
             if abs(mpi_energy - serial_energy) > args.tolerance:
                 raise AssertionError(
                     f"single-rank MPI {mpi_energy} differs from serial {serial_energy} "

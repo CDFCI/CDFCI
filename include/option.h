@@ -52,6 +52,17 @@ void option_merge_patch(Option &option, Option &&default_option)
 namespace optutil
 {
 
+    inline bool energy_correction_enabled(const Option &opt)
+    {
+        const auto &solver = opt.at("solver");
+        const auto type = solver.value("type", "cdfci");
+        if (type != "cdfci" && type != "mpi_cdfci") return false;
+        if (!solver.contains(type)) return false;
+        const auto &cdfci = solver.at(type);
+        return cdfci.contains("energy_correction") &&
+               cdfci.at("energy_correction").value("external", false);
+    }
+
     inline int init_iteration(const Option &opt)
     {
         return opt.at("optimal_orbitals").at("init_iteration").get<int>();

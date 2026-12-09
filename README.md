@@ -2,53 +2,53 @@
 
 [![CDFCI\_Test](https://github.com/CDFCI/CDFCI/actions/workflows/cdfci_test.yml/badge.svg?branch=master)](https://github.com/CDFCI/CDFCI/actions/workflows/cdfci_test.yml)
 
-CDFCI (Coordinate Descent Full Configuration Interaction) is a modern, efficient solver for the ground-state electronic structure problem in quantum chemistry. It is implemented in modern C++17 with support for large-scale sparse wavefunctions and adaptive compression strategies.
+CDFCI (Coordinate Descent Full Configuration Interaction) is a modern, efficient solver for ground-state electronic structure calculations in quantum chemistry. Implemented in C++17, it supports compression of large-scale sparse wavefunctions and high-performance iterative solution.
 
-📖 中文说明请参见：[README\_zh.md](doc/README_zh.md)
+Chinese version: [README_zh.md](doc/README_zh.md)
 
 ---
 
-## ✨ Overview
+## ✨ Algorithm Overview
 
-CDFCI reformulates the full configuration interaction (FCI) eigenvalue problem as a large-scale unconstrained nonconvex optimization problem. It solves this problem using adaptive coordinate descent with deterministic compression.
+CDFCI reformulates the full configuration interaction (FCI) eigenvalue problem as an unconstrained nonconvex optimization problem and solves it using adaptive coordinate descent with compression.
 
 Key features:
 
-* Coordinate-wise update of Slater determinants
-* Adaptive compression via `z_threshold`
-* Deterministic and memory-aware wavefunction storage
-* Optional support for OpenMP (multi-threaded)
-* Optional MPI solver for multi-node calculations
+* Coordinate-wise updates based on Slater determinants
+* Controllable compression accuracy (`z_threshold`)
+* Memory-aware truncation strategies
+* Optional parallel implementation using OpenMP
+* Optional MPI solver for calculations across multiple nodes
 
 ---
 
-## 📄 Citation
+## 📄 References
 
 The primary paper for this software package is:
 
-* **CDFCI Software Paper**
-  Y. Zhang, Z. Wang, J. Lu, Y. Li, [*ACM Transactions on Mathematical Software*, 2026](https://doi.org/10.1145/3862630)
+* **CDFCI Software Paper**:
+  Y. Zhang, Z. Wang, J. Lu, Y. Li, [*DOI: 10.1145/3862630*, 2026](https://dl.acm.org/doi/10.1145/3862630)
 
-Algorithm-specific papers:
+Papers on the individual algorithms include:
 
-* **CDFCI Core Algorithm**
+* **Original CDFCI Algorithm**:
   Z. Wang, Y. Li, J. Lu, [*JCTC*, 15(6), 2019](https://pubs.acs.org/doi/10.1021/acs.jctc.9b00138)
 
-* **Optimal Orbital Selection (OptOrbFCI)**
+* **Optimal Orbital Selection (OptOrbFCI) Extension**:
   Y. Li, J. Lu, [*JCTC*, 16(10), 2020](https://pubs.acs.org/doi/10.1021/acs.jctc.0c00613)
 
-* **Low-lying Excited States Extension**
+* **Low-lying Excited States (xCDFCI)**
   Z. Wang, Z. Zhang, J. Lu, Y.Li, [*JCTC*, 19(21), 2023](https://pubs.acs.org/doi/abs/10.1021/acs.jctc.3c00452)
 
-* **Multicoordinate Parallel Extension**
+* **Multicoordinate Parallel Extension (mCDFCI)**:
   Y. Zhang, W. Gao, Y. Li, [*JCTC*, 21(5), 2025](https://pubs.acs.org/doi/10.1021/acs.jctc.4c01530)
 
-with convergence guarantee:
+Convergence guarantees are provided by:
 
-* **Coordinate Descent Convergence Theory**
+* **Theoretical Analysis and Convergence Proof**:
   Y. Li, J. Lu, Z. Wang, [*SIAM J. Sci. Comput.*, 41(4), 2019](https://doi.org/10.1137/18M1202505)
 
-Please cite the relevant paper(s) if you use this software.
+Please cite the relevant papers if you use this software package or the CDFCI algorithms.
 
 ---
 
@@ -65,42 +65,51 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ```
 
-Eigen is discovered on the system or fetched automatically during configure.
-The following executables will be generated in `build/bin`:
+CMake prefers a system installation of Eigen and downloads it automatically if none is found.
+Executables are generated in `build/bin`; OpenMP variants are built only when OpenMP is available:
 
-* `cdfci`: single-threaded version
-* `cdfci_omp`: OpenMP-enabled version
-* `xcdfci`: for excited states
-* `xcdfci_omp`: OpenMP-enabled excited-state version
-* `optorbfci`: for orbital rotation and compression
-* `cdfci_tools`: auxiliary utilities
+* `cdfci`: single-threaded main program
+* `cdfci_omp`: multithreaded version with OpenMP enabled
+* `xcdfci`: excited-state calculations
+* `xcdfci_omp`: excited-state version with OpenMP enabled
+* `optorbfci`: orbital rotation and compression
+* `cdfci_tools`: utility programs
 
-You can build a specific executable with, for example,
-`cmake --build build --target cdfci`. The main configuration options are:
+You can also build a specific program using commands such as `cmake --build build --target cdfci`.
 
-* `CDFCI_ENABLE_OPENMP=ON|OFF`: build OpenMP variants when available (default `ON`)
-* `CDFCI_ENABLE_MPI=ON|OFF`: build MPI variants when MPI is available (default `OFF`)
-* `CDFCI_BUILD_PYTHON=ON|OFF`: build the `_cdfci` Python extension (default `OFF`)
-* `BUILD_TESTING=ON|OFF`: build regression-test executables (default `ON`)
-* `CDFCI_ARCH_FLAGS="..."`: add optional architecture-specific compiler flags
+Main build options:
 
-Install with `cmake --install build --prefix /path/to/prefix`. The legacy
-Makefile remains available for existing workflows, but CMake is the supported
-and CI-tested build path.
+* `CDFCI_ENABLE_OPENMP=ON|OFF`: build OpenMP variants when OpenMP is available; default `ON`
+* `CDFCI_ENABLE_MPI=ON|OFF`: build MPI variants; requires an available MPI implementation; default `OFF`
+* `CDFCI_BUILD_PYTHON=ON|OFF`: build the `_cdfci` Python extension; default `OFF`
+* `CDFCI_BUILD_BENCHMARKS=ON|OFF`: build energy-correction benchmark tools; default `OFF`
+* `BUILD_TESTING=ON|OFF`: build regression-test executables; default `ON`
+* `CDFCI_ARCH_FLAGS="..."`: add compiler flags for a specific processor architecture
 
-### Requirements
+Common commands for release preparation:
 
-* C++17 compiler (GCC ≥ 9, Clang ≥ 10, or ICC)
+* `ctest --test-dir build --output-on-failure`: run regression tests
+* `cmake --build build --target examples`: run examples
+* `cmake --install build --prefix /path`: install programs
+
+CMake is the officially supported build system and is validated by CI. The legacy Makefile remains available for existing workflows.
+`make test` / `make check` run only the legacy integral and solver regression tests and do not cover the full CTest suite.
+See the [test documentation](test/README.md) for complete test commands and optional Python, MPI, and benchmark checks.
+
+### Build Requirements
+
+* A C++17 compiler (GCC ≥ 9 or Clang ≥ 10 recommended)
 * CMake 3.20 or newer
-* [Eigen3](https://eigen.tuxfamily.org) (fetched automatically if unavailable)
-* OpenMP (optional)
-* MPI implementation with a C++ compiler wrapper (optional, for MPI builds)
+* Required library: Eigen3 (downloaded automatically by CMake if not installed on the system)
+* Optional dependency: OpenMP
+* Optional dependency: MPI (required only for MPI builds)
 
 ---
 
-### MPI build and run
+### MPI Build and Run
 
-Build the MPI targets with the same MPI implementation used to launch them:
+The standard release binary package does not include MPI support.
+Users who need MPI should build CDFCI from source.
 
 ```bash
 cmake -S . -B build-mpi -DCMAKE_BUILD_TYPE=Release -DCDFCI_ENABLE_MPI=ON
@@ -108,15 +117,12 @@ cmake --build build-mpi --target cdfci_mpi_serial cdfci_mpi --parallel
 mpirun -n 2 build-mpi/bin/cdfci_mpi_serial /path/to/input.json
 ```
 
-Set `solver.type` to `mpi_cdfci` and provide `solver.mpi_cdfci` options, for
-example `num_iterations`, `report_interval`, and `num_coordinates`. The
-`cdfci_mpi_serial` target uses one CPU thread per rank; `cdfci_mpi` also enables
-OpenMP when available. A one-rank `mpi_cdfci` run uses the serial/OpenMP solver
-path. MPI builds require a matching launcher and runtime library on every
-node. The standard release binary package is built without MPI; MPI users
-should build from source against their cluster's MPI implementation.
+Two MPI build targets are available:
+`cdfci_mpi_serial` uses one CPU thread per MPI rank,
+while `cdfci_mpi` additionally enables OpenMP parallelism when OpenMP is available.
 
-An MPI input uses the same Hamiltonian format as a serial input:
+MPI input uses the same Hamiltonian format as serial input.
+Set `solver.type` to `mpi_cdfci` and specify the corresponding parameters under `solver.mpi_cdfci`. An example input is shown below:
 
 ```json
 {
@@ -136,14 +142,16 @@ An MPI input uses the same Hamiltonian format as a serial input:
 }
 ```
 
-MPI regression tests can be run with
+When running with only one MPI rank, `mpi_cdfci` uses the corresponding serial or OpenMP solver path.
+
+MPI regression test command:
 `ctest --test-dir build-mpi -L mpi --output-on-failure`.
 
 ---
 
 ## 📥 Input Format (JSON)
 
-The solver accepts a JSON input file. Example:
+CDFCI uses a JSON configuration file to control the calculation.
 
 ```json
 {
@@ -167,18 +175,11 @@ The solver accepts a JSON input file. Example:
 }
 ```
 
-More examples, including [a full documentation for input and output](./examples/README.md), can be found in the `examples/` directory.
-
-Quickstart:
-```bash
-cd examples && ../build/bin/cdfci demo_input_cdfci.json
-```
+More example inputs are available in `examples/`. See the [example documentation](examples/README.md) for complete input and output descriptions.
 
 ---
 
-## 🧪 Testing
-
-To compile and run regression tests:
+## 🧪 Tests
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -186,44 +187,32 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-Example systems and expected energies are provided in `regression_tests`.
+Regression inputs and reference energies are in `regression_tests/`. The default tests also cover energy corrections, checkpoint I/O,
+caching, and parameter parsing. Python, MPI, and benchmark checks require the corresponding build options to be enabled.
 
 ---
 
-## 📊 Reproducibility
+## 📊 Reproducing Published Results
 
-The `examples/` directory mainly contains simple, small-scale examples for quick runs. The `papers/` directory contains examples discussed in the experimental sections of related papers, including those from the primary software paper and the algorithm-specific papers listed above. Python and [PySCF](https://github.com/pyscf/pyscf) are required to generate FCIDUMP files.
+The `examples/` and `papers/` directories contain all input files and scripts used to reproduce the experiments. Install [PySCF](https://github.com/pyscf/pyscf) to generate FCIDUMP files.
 
 ---
 
-## 👥 Developers
+## 👥 Authors
 
-* [Yuejia Zhang](https://ninotreve.github.io/) (School of Mathematical Sciences, Fudan University)
 * Zhe Wang (Department of Mathematics, Duke University)
-* [Jianfeng Lu](https://services.math.duke.edu/~jianfeng/) (Department of Mathematics,
-  Department of Physics and Department of Chemistry, Duke University)
-* [Yingzhou Li](http://yingzhouli.com/) (School of Mathematical Sciences and
-  Shanghai Key Laboratory for Contemporary Applied Mathematics,
-  Fudan University)
-
+* [Jianfeng Lu](https://services.math.duke.edu/~jianfeng/) (Department of Mathematics, Duke University)
+* [Yingzhou Li](http://yingzhouli.com/) (School of Mathematical Sciences, Fudan University)
+* [Yuejia Zhang](https://yuejiazhang.com/) (School of Mathematical Sciences, Fudan University)
 
 ---
 
 ## 🪙 Acknowledgements
 
-This work was supported in part
-by the National Natural Science Foundation of China under Grant
-Nos. 12271109 and 12526211;
-by the U.S. National Science Foundation
-(NSF) under Grant Nos. DMS-1454939 and DMS-2012286;
-by the Shanghai Pilot Program for Basic Research-Fudan University
-under Grant No. 21TQ1400100 (22TQ017);
-by the Scientific Research Innovation Capability Support Project
-for Young Faculty under Grant No. SRICSPYF-ZY2025159;
-and by the Xuemin Institute of Advanced Studies, Fudan University.
+This work was supported in part by the National Natural Science Foundation of China under Grant Nos. 12271109 and 12526211, by the U.S. National Science Foundation (NSF) under Grant Nos. DMS-1454939 and DMS-2012286, by the Shanghai Pilot Program for Basic Research-Fudan University under Grant No. 21TQ1400100 (22TQ017), by the Scientific Research Innovation Capability Support Project for Young Faculty under Grant No. SRICSPYF-ZY2025159, by the Xuemin Institute of Advanced Studies, Fudan University, and by the Fudan Kunpeng & Ascend Center of Cultivation.
 
 ---
 
 ## ⚖️ License
 
-This project is licensed under the BSD 3-Clause License. See the [LICENSE](./LICENSE) file for details.
+This project is licensed under the BSD 3-Clause License. See the [LICENSE](LICENSE) file in the repository root for details.

@@ -93,6 +93,8 @@ DIR_TEST = test
 SOURCE_TEST = test_system.cpp
 TARGET_TEST = cdfci_test
 TARGET_OMP_TEST = $(TARGET_TEST)_omp
+TARGET_INTEGRAL_TEST = $(TARGET_TEST)_fcidump
+TARGET_INTEGRAL_OMP_TEST = $(TARGET_INTEGRAL_TEST)_omp
 
 # examples directory
 DIR_EXAMPLES = examples
@@ -155,16 +157,21 @@ debug:
 
 .PHONY: build_test
 build_test:
+	$(CC_TEST) $(CCFLAG) $(DIR_TEST)/test_fcidump.cpp -o $(DIR_TEST)/$(TARGET_INTEGRAL_TEST) $(LFLAG)
+	$(CC_TEST) $(CCFLAG) $(OMP_TEST_FLAG) $(DIR_TEST)/test_fcidump.cpp -o $(DIR_TEST)/$(TARGET_INTEGRAL_OMP_TEST) $(LFLAG) $(OMP_LFLAG)
 	$(CC_TEST) $(CCFLAG) $(DIR_TEST)/$(SOURCE_TEST) -o $(DIR_TEST)/$(TARGET_TEST) $(LFLAG)
 	$(CC_TEST) $(CCFLAG) $(OMP_TEST_FLAG) $(DIR_TEST)/$(SOURCE_TEST) -o $(DIR_TEST)/$(TARGET_OMP_TEST) $(LFLAG) $(OMP_LFLAG)
 
 .PHONY: test
 test: build_test
 	@echo "Running regression tests..."
+	cd $(DIR_TEST) && ./$(TARGET_INTEGRAL_TEST) -D
 	cd $(DIR_TEST) && ./$(TARGET_TEST) -D
 ifeq ($(OS), Windows_NT)
+	cd $(DIR_TEST) && set OMP_NUM_THREADS=4 && set OMP_DYNAMIC=FALSE && ./$(TARGET_INTEGRAL_OMP_TEST) -D
 	cd $(DIR_TEST) && set OMP_NUM_THREADS=2 && ./$(TARGET_OMP_TEST) -D
 else
+	cd $(DIR_TEST) && OMP_NUM_THREADS=4 OMP_DYNAMIC=FALSE ./$(TARGET_INTEGRAL_OMP_TEST) -D
 	cd $(DIR_TEST) && OMP_NUM_THREADS=2 ./$(TARGET_OMP_TEST) -D
 endif
 
@@ -213,3 +220,5 @@ clean:
 	rm -f $(DIR_DEBUG)/$(TARGET_CDFCI)
 	rm -f $(DIR_TEST)/$(TARGET_TEST)
 	rm -f $(DIR_TEST)/$(TARGET_OMP_TEST)
+	rm -f $(DIR_TEST)/$(TARGET_INTEGRAL_TEST)
+	rm -f $(DIR_TEST)/$(TARGET_INTEGRAL_OMP_TEST)

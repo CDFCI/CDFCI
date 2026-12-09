@@ -23,9 +23,10 @@
 #define CDFCI_RUN_CASE(N)           \
     case N:                         \
     {                               \
-        CDFCIProgram<N> cdfci(opt); \
-        cdfci.print_header();       \
-        return cdfci.run();         \
+        return with_cdfci_program<N>(opt, [](auto &cdfci) { \
+            cdfci.print_header();   \
+            return cdfci.run();     \
+        });                         \
     }
 
 #define XCDFCI_RUN_CASE(N, NSTATES)                         \
@@ -75,7 +76,7 @@ public:
 
     const int bytes_per_size_t = sizeof(CDFCIProgram<1>::det_type);
     const int bits_per_size_t  = bytes_per_size_t * CHAR_BIT;
-    const int bytes_per_value  = sizeof(CDFCIProgram<1>::mapped_type);
+    int       bytes_per_value  = sizeof(CDFCIProgram<1, false>::mapped_type);
     int       norb;
     int       size_t_per_det; // The template argument N
     int       bytes_per_entry;
@@ -152,7 +153,24 @@ public:
 
     void get_bytes_per_entry()
     {
-        bytes_per_entry = bytes_per_size_t * size_t_per_det + bytes_per_value * (opt["solver"]["type"] == "xcdfci" ? static_cast<int>(opt["num_states"]) : 1);;
+        if (opt["solver"]["type"] == "xcdfci")
+            bytes_per_value = xcdfci_value_bytes(opt.at("num_states").get<int>());
+        else
+            bytes_per_value = optutil::energy_correction_enabled(opt)
+                ? sizeof(CDFCIProgram<1, true>::mapped_type)
+                : sizeof(CDFCIProgram<1, false>::mapped_type);
+        bytes_per_entry = bytes_per_size_t * size_t_per_det + bytes_per_value;
+    }
+
+    static int xcdfci_value_bytes(int states)
+    {
+        // XCDFCI rounds up to an instantiated array, including unused states.
+        if (states < 1 || states > 16)
+            throw std::invalid_argument("num_states should be between 1 and 16");
+        if (states <= 2) return sizeof(XCDFCIProgram<1, 2>::mapped_type);
+        if (states <= 4) return sizeof(XCDFCIProgram<1, 4>::mapped_type);
+        if (states <= 8) return sizeof(XCDFCIProgram<1, 8>::mapped_type);
+        return sizeof(XCDFCIProgram<1, 16>::mapped_type);
     }
 
     void get_max_wavefunction_size()
@@ -364,7 +382,8 @@ public:
 
     void get_bytes_per_entry()
     {
-        bytes_per_entry = bytes_per_size_t * size_t_per_det + bytes_per_value * num_states_preallocated;
+        bytes_per_value = xcdfci_value_bytes(num_states_preallocated);
+        bytes_per_entry = bytes_per_size_t * size_t_per_det + bytes_per_value;
     }
 
     Result run() const
@@ -457,7 +476,7 @@ public:
         norb           = optutil::num_orbitals_compressed(opt) * 2;
         size_t_per_det = 1 + (norb - 1) / bits_per_size_t;
 
-        bytes_per_entry = bytes_per_size_t * size_t_per_det + bytes_per_value;
+        get_bytes_per_entry();
     }
 
     NumericalType run() const

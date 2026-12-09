@@ -42,23 +42,24 @@ void time_block(const std::string& tag, Func&& f)
     std::cout << "[Timer] " << tag << " took " << dt << " s\n";
 }
 
-template <int N>
+template <int N, bool ENERGY_CORRECTION = false>
 class CDFCIProgram
 {
 public:
     using ham_type    = Hamiltonian<N>;
     using det_type    = typename ham_type::det_type;
     using key_type    = det_type;
-    using mapped_type = std::array<NumericalType, 2>;
+    using coefficient_type = std::array<NumericalType, 2>;
     using equal_type  = DeterminantEqual<N>;
 #ifdef CDFCI_SOLVER_SERIAL
     using hash_type      = DeterminantHash<N>;
-    using container_type = ContainerRobinhood<key_type, mapped_type, hash_type, equal_type>;
+    using container_type = ContainerRobinhood<key_type, coefficient_type, hash_type, equal_type>;
 #else
     using hash_type      = DeterminantHashRobinhood<N>;
-    using container_type = ContainerCuckoo<key_type, mapped_type, hash_type, equal_type>;
+    using container_type = ContainerCuckoo<key_type, coefficient_type, hash_type, equal_type>;
 #endif
-    using wf_type     = WaveFunction<container_type>;
+    using wf_type     = WaveFunction<container_type, 1, ENERGY_CORRECTION>;
+    using mapped_type = typename wf_type::mapped_type;
     using solver_type = Solver<ham_type, wf_type>;
 #ifdef CDFCI_ENABLE_MPI
     using mpi_solver_type = MPICDFCISolver<ham_type, wf_type>;
@@ -76,13 +77,13 @@ public:
     // wf_type vec_xz;
 
     std::unique_ptr<RDM<wf_type>> rdm_ptr;
-    std::unique_ptr<Perturbation<ham_type,wf_type>> ptb_ptr;
 
     CDFCIProgram() { }
 
     CDFCIProgram(Option option)
     {
         opt = option;
+        reject_legacy_perturbation();
         ham_ptr = Hamiltonian<N>::init(opt["hamiltonian"]);
         init_solver();
     }
@@ -90,6 +91,7 @@ public:
     CDFCIProgram(Option option, Fcidump &fci)
     {
         opt = option;
+        reject_legacy_perturbation();
 
         ham_ptr = std::make_unique<HamiltonianMolecule<N>>(fci);
 
@@ -103,8 +105,8 @@ public:
         det_type::constuct_masks();
         wf_type vec_xz;
         time_block("Solver", [&]{
-            if (is_mpi_solver() && (opt.contains("perturbation") || opt.contains("rdm")))
-                throw std::invalid_argument("perturbation and rdm are not supported by mpi_cdfci.");
+            if (is_mpi_solver() && opt.contains("rdm"))
+                throw std::invalid_argument("RDM is not supported by mpi_cdfci.");
 #ifdef CDFCI_ENABLE_MPI
             if (is_mpi_solver() && !single_rank_openmp)
                 vec_xz = mpi_solver_ptr->solve(*ham_ptr);
@@ -116,25 +118,6 @@ public:
                     throw std::runtime_error("Solver failed with status " + std::to_string(solve_status));
             }
         });
-
-        if (opt.contains("perturbation"))
-        {
-            time_block("Perturbation energy", [&]{
-                using wff_type = typename wf_type::wff_type;
-                wff_type my_wff, sub_xz;
-                auto move_wff_functor = [&](const auto& val) {
-                    my_wff.push_back(val.first, val.second);
-                };
-                vec_xz.loop(move_wff_functor);
-                vec_xz.clear();
-                vec_xz.update_coordinate(my_wff, *ham_ptr, sub_xz,
-                                         opt["perturbation"].value("z_threshold", 0.0));
-                std::cout << "Number of determinants in perturbation wave function: "
-                          << vec_xz.size_x() << " | " << vec_xz.size_z() << std::endl;
-                ptb_ptr = std::make_unique<Perturbation<ham_type,wf_type>>();
-                ptb_ptr->compute_perturbation_energy(vec_xz, *ham_ptr);
-            });
-        }
 
         if (opt.contains("rdm"))
         {
@@ -184,6 +167,14 @@ public:
     }
 
 private:
+    void reject_legacy_perturbation() const
+    {
+        if (opt.contains("perturbation"))
+            throw std::invalid_argument("Top-level perturbation (Hc reconstruction) has been removed; "
+                                        "use solver.cdfci.energy_correction.external or "
+                                        "solver.mpi_cdfci.energy_correction.external instead.");
+    }
+
 #ifdef CDFCI_ENABLE_MPI
     bool single_rank_openmp = false;
 #endif
@@ -217,9 +208,25 @@ private:
         else
         {
             solver_ptr = Solver<ham_type, wf_type>::init(opt["solver"]);
+            if (solver_ptr->energy_correction_active() != ENERGY_CORRECTION)
+                throw std::invalid_argument("CDFCI record type must match energy_correction.external; "
+                                            "use with_cdfci_program for runtime dispatch");
         }
     }
 };
+
+// Keep storage selection consistent across JSON, Python and orbital optimization.
+// The callback must consume the program while it is alive.
+template <int N, typename Func, typename... Args>
+auto with_cdfci_program(const Option &opt, Func &&f, Args &...args)
+{
+    if (optutil::energy_correction_enabled(opt)) {
+        CDFCIProgram<N, true> program(opt, args...);
+        return f(program);
+    }
+    CDFCIProgram<N, false> program(opt, args...);
+    return f(program);
+}
 
 template <int N, int NSTATES>
 class XCDFCIProgram
@@ -249,6 +256,8 @@ public:
     XCDFCIProgram(Option option, int num_states)
     {
         opt = option;
+        if (opt.contains("perturbation"))
+            throw std::invalid_argument("Top-level perturbation (Hc reconstruction) has been removed.");
         opt["solver"]["num_states"] = num_states;
         ham_ptr = Hamiltonian<N>::init(opt["hamiltonian"]);
         solver_ptr = Solver<ham_type, wf_type>::init(opt["solver"]);
@@ -303,6 +312,14 @@ public:
     OptOrbFCIProgram(Option option)
     {
         opt = option;
+        // Orbital optimization consumes both spin-summed density matrices.
+        if (!opt.contains("rdm") || !opt.at("rdm").is_object() ||
+            !opt.at("rdm").value("compute_1RDM", false) ||
+            !opt.at("rdm").value("compute_2RDM", false) ||
+            opt.at("rdm").value("spin_seperate", false))
+            throw std::invalid_argument(
+                "OptOrbFCI requires rdm.compute_1RDM=true, rdm.compute_2RDM=true "
+                "and rdm.spin_seperate=false.");
         try
         {
             std::string fcidump_path = optutil::fcidump_path(opt);
@@ -345,34 +362,28 @@ public:
         // transform two_body_integral → Eigen::Tensor<value_type, 4>
         two_int.resize(norb_orig, norb_orig, norb_orig, norb_orig);
         two_int.setZero();
-        for (const auto &[pq, inner] : fci.two_body_integral)
-        {
-            int p = pq.first;
-            int q = pq.second;
-            if (p % 2 == 1 || q % 2 == 1)
-                continue;
-            p /= 2;
-            q /= 2;
-            for (const auto &[rs, val] : inner)
-            {
-                int r = rs.first;
-                int s = rs.second;
-                if (r % 2 == 1 || s % 2 == 1)
-                    continue;
-                r /= 2;
-                s /= 2;
-                two_int(p, r, q, s) = val;
-                two_int(q, s, p, r) = val;
-            }
-        }
+        const auto store_spatial_integral = [&](Orbital i, Orbital j, Orbital a, Orbital b,
+                                                 NumericalType value) {
+            two_int(i, a, j, b) = value;
+            two_int(j, b, i, a) = value;
+        };
+        if (fci.uses_packed_rhf_integrals())
+            fci.for_each_rhf_spatial_integral(store_spatial_integral);
+        else
+            fci.for_each_two_body_integral([&](Orbital i, Orbital j, Orbital a, Orbital b,
+                                              NumericalType value) {
+                if ((i | j | a | b) % 2 == 0)
+                    store_spatial_integral(i / 2, j / 2, a / 2, b / 2, value);
+            });
     }
 
     ~OptOrbFCIProgram() {}
 
     NumericalType run()
     {
-        NumericalType energy;
-
+        if (init_iter != 0)
+            throw std::invalid_argument(
+                "OptOrbFCI resume via optimal_orbitals.init_iteration is not implemented; use 0.");
         Matrix        U(norb_orig, norb_comp);
         NumericalType zero_rdm;
         Matrix        one_rdm(norb_comp, norb_comp);
@@ -380,27 +391,23 @@ public:
 
         U.setZero();
 
-        if (init_iter == 0)
-        {
-            std::vector<std::pair<Orbital, NumericalType>> Eidx =
-                get_sorted_orbital_energy(fci.orbital_energy, norb_orig);
+        std::vector<std::pair<Orbital, NumericalType>> Eidx =
+            get_sorted_orbital_energy(fci.orbital_energy, norb_orig);
 
-            for (int i = 0; i < norb_comp; i++)
-                U(Eidx[alpha(i)].first / 2, i) = 1.0;
+        for (int i = 0; i < norb_comp; i++)
+            U(Eidx[alpha(i)].first / 2, i) = 1.0;
 
-            fci = rotate_basis(fci, U);
-            // run cdfci
-            CDFCIProgram<N> cdfci(opt, fci);
+        fci = rotate_basis(fci, U);
+        // run cdfci
+        const auto solve_and_rdm = [&](auto &cdfci) {
             Result result = cdfci.run();
-            energy = result.energy;
             cdfci.rdm_ptr->output_rdm(zero_rdm, one_rdm, two_rdm);
+            return result;
+        };
+        Result result = with_cdfci_program<N>(opt, solve_and_rdm, fci);
+        NumericalType energy = result.energy;
 
-            init_iter = 1;
-        }
-        else
-        {
-            // load history file
-        }
+        init_iter = 1;
 
         Optimizer myOpt(opt["optimal_orbitals"]["optimizer"], zero_int, one_int, two_int);
         for (int iter = init_iter; iter < max_iter; iter++)
@@ -427,8 +434,7 @@ public:
 
             fci = rotate_basis(fci, U);
             // run cdfci
-            CDFCIProgram<N> cdfci(opt, fci);
-            Result result = cdfci.run();
+            Result result = with_cdfci_program<N>(opt, solve_and_rdm, fci);
             NumericalType   new_energy = result.energy;
 
             // check convergence for optorbfci
@@ -436,7 +442,6 @@ public:
                 return new_energy;
 
             energy = new_energy;
-            cdfci.rdm_ptr->output_rdm(zero_rdm, one_rdm, two_rdm);
         }
 
         return energy;

@@ -7,11 +7,36 @@ namespace py = pybind11;
 PYBIND11_MODULE(_cdfci, m) {
     m.doc() = "Python bindings for CDFCI";
 
+    py::class_<EnergyCorrectionResult>(m, "EnergyCorrectionResult")
+        .def_readonly("estimator", &EnergyCorrectionResult::estimator)
+        .def_readonly("iteration", &EnergyCorrectionResult::iteration)
+        .def_readonly("variational_energy", &EnergyCorrectionResult::variational_energy)
+        .def_readonly("internal_correction", &EnergyCorrectionResult::internal_correction)
+        .def_readonly("external_correction", &EnergyCorrectionResult::external_correction)
+        .def_readonly("corrected_energy", &EnergyCorrectionResult::corrected_energy)
+        .def_readonly("internal_residual_norm", &EnergyCorrectionResult::internal_residual_norm)
+        .def_readonly("stored_residual_norm", &EnergyCorrectionResult::stored_residual_norm)
+        .def_readonly("internal_valid", &EnergyCorrectionResult::internal_valid)
+        .def_readonly("external_valid", &EnergyCorrectionResult::external_valid)
+        .def_readonly("valid", &EnergyCorrectionResult::valid)
+        .def_readonly("status", &EnergyCorrectionResult::status)
+        .def_readonly("compressed_z", &EnergyCorrectionResult::compressed_z)
+        .def_readonly("diagonal_evaluations", &EnergyCorrectionResult::diagonal_evaluations)
+        .def_readonly("seconds", &EnergyCorrectionResult::seconds);
+
     py::class_<Result>(m, "CDFCIResult")
         .def(py::init<>())
         .def_readonly("energy", &Result::energy)
         .def_readonly("state_energies", &Result::state_energies)
-        .def_readonly("iterations", &Result::iterations);
+        .def_readonly("iterations", &Result::iterations)
+        .def_readonly("energy_history", &Result::energy_history)
+        .def_readonly("hamiltonian_columns", &Result::hamiltonian_columns)
+        .def_readonly("hamiltonian_columns_history", &Result::hamiltonian_columns_history)
+        .def_readonly("energy_correction", &Result::energy_correction)
+        .def_readonly("energy_correction_history", &Result::energy_correction_history)
+        .def_readonly("energy_correction_seconds", &Result::energy_correction_seconds)
+        .def_readonly("energy_correction_evaluations", &Result::energy_correction_evaluations)
+        .def_readonly("converged", &Result::converged);
 
     py::class_<CDFCIDriverFacade>(m, "CDFCI")
         .def(py::init<const std::string &>(), py::arg("fcidump_path"))

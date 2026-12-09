@@ -1,0 +1,17 @@
+{
+    "geometry": "O 0 0 0; H 0 -0.757 0.587; H 0 0.757 0.587",
+    "unit": "Angstrom",
+    "basis": "sto-3g",
+    "charge": 0,
+    "spin": 0,
+    "frozen_orbitals": 0,
+    "norb": 7,
+    "nelec": 10,
+    "pyscf_version": "2.5.0",
+    "rhf_energy": -74.96306312972915,
+    "fci_energy": -75.01264711899282,
+    "fci_solver": "pyscf.fci.direct_spin1",
+    "fci_tolerance": 1e-14,
+    "integral_export_threshold": 1e-15,
+    "fcidump_sha256": "3f93f41448c5c95942737555cd9cbb31ccdb420baf28dbe688020e7afc76709b"
+}

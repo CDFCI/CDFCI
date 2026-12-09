@@ -6,7 +6,7 @@ endif()
 
 project(
     CDFCI
-    VERSION 1.1.0
+    VERSION 1.2.0
     DESCRIPTION "Coordinate Descent Full Configuration Interaction"
     LANGUAGES CXX
 )
@@ -19,6 +19,7 @@ include(GNUInstallDirs)
 option(CDFCI_ENABLE_OPENMP "Build OpenMP-enabled executables when OpenMP is available" ON)
 option(CDFCI_ENABLE_MPI "Build MPI-enabled CDFCI executables" OFF)
 option(CDFCI_BUILD_PYTHON "Build the optional Python extension module" OFF)
+option(CDFCI_BUILD_BENCHMARKS "Build energy-correction benchmark tools" OFF)
 set(CDFCI_ARCH_FLAGS "" CACHE STRING "Additional architecture-specific compiler flags")
 
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -113,6 +114,11 @@ cdfci_add_executable(xcdfci src/xcdfci.cpp)
 cdfci_add_openmp_executable(cdfci_omp src/main.cpp)
 cdfci_add_openmp_executable(xcdfci_omp src/xcdfci.cpp)
 
+if(CDFCI_BUILD_BENCHMARKS)
+    cdfci_add_executable(cdfci_energy_correction_benchmark test/benchmark_energy_correction.cpp)
+    cdfci_add_openmp_executable(cdfci_energy_correction_benchmark_omp test/benchmark_energy_correction.cpp)
+endif()
+
 if(CDFCI_ENABLE_MPI)
     find_package(MPI REQUIRED COMPONENTS CXX)
     cdfci_add_executable(cdfci_mpi src/main.cpp)
@@ -169,6 +175,65 @@ if(CDFCI_BUILD_PYTHON)
 endif()
 
 if(BUILD_TESTING)
+    foreach(kind checkpoint energy_correction shifted_cache)
+        cdfci_add_executable(cdfci_${kind}_test test/test_${kind}.cpp)
+        add_test(NAME cdfci.${kind} COMMAND cdfci_${kind}_test)
+        set_tests_properties(cdfci.${kind} PROPERTIES
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 300)
+        if(CDFCI_HAVE_OPENMP)
+            cdfci_add_openmp_executable(cdfci_${kind}_test_omp test/test_${kind}.cpp)
+            add_test(NAME cdfci.${kind}_openmp COMMAND cdfci_${kind}_test_omp)
+            set_tests_properties(cdfci.${kind}_openmp PROPERTIES
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                ENVIRONMENT "OMP_NUM_THREADS=2;OMP_DYNAMIC=false" PROCESSORS 2 TIMEOUT 300)
+        endif()
+    endforeach()
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        if(TARGET cdfci_python)
+            add_test(NAME cdfci.python_correction
+                COMMAND "${Python_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/test/test_python_correction.py"
+                    "$<TARGET_FILE_DIR:cdfci_python>"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/data/h2o_sto3g_psi4.FCIDUMP")
+            set_tests_properties(cdfci.python_correction PROPERTIES
+                ENVIRONMENT "OMP_NUM_THREADS=1;OMP_DYNAMIC=false" TIMEOUT 60)
+        endif()
+        foreach(frontend_target cdfci cdfci_omp)
+            if(TARGET ${frontend_target})
+                add_test(NAME ${frontend_target}.frontend_correction
+                    COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/test/test_frontend_correction.py"
+                        "$<TARGET_FILE:${frontend_target}>"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/data/h2o_sto3g_psi4.FCIDUMP")
+                set_tests_properties(${frontend_target}.frontend_correction PROPERTIES
+                    ENVIRONMENT "OMP_NUM_THREADS=1;OMP_DYNAMIC=false" TIMEOUT 60)
+            endif()
+        endforeach()
+        foreach(benchmark_target cdfci_energy_correction_benchmark cdfci_energy_correction_benchmark_omp)
+            if(TARGET ${benchmark_target})
+                set(benchmark_test_args)
+                if(benchmark_target MATCHES "_omp$")
+                    list(APPEND benchmark_test_args --smoke)
+                endif()
+                add_test(NAME ${benchmark_target}.output
+                    COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/test/test_benchmark_output.py"
+                        "$<TARGET_FILE:${benchmark_target}>"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/data/h2o_sto3g_psi4.FCIDUMP"
+                        ${benchmark_test_args})
+                set_tests_properties(${benchmark_target}.output PROPERTIES
+                    ENVIRONMENT "OMP_NUM_THREADS=2;OMP_DYNAMIC=false" LABELS benchmark TIMEOUT 60)
+                if(benchmark_target MATCHES "_omp$")
+                    set_tests_properties(${benchmark_target}.output PROPERTIES PROCESSORS 2)
+                endif()
+            endif()
+        endforeach()
+    endif()
+
+    cdfci_add_executable(cdfci_test_fcidump test/test_fcidump.cpp)
+    add_test(NAME cdfci.integrals COMMAND "$<TARGET_FILE:cdfci_test_fcidump>")
+
     set(
         CDFCI_REGRESSION_TEST_CASES
         c2_ccpvdz_psi4
@@ -180,6 +245,11 @@ if(BUILD_TESTING)
         n2_ccpvdz_psi4
         n2_ccpvdz_psi4_eps1e-2
         n2_ccpvdz_psi4_triplet
+        correction_pt2_scalar
+        correction_olsen_scalar
+        correction_olsen_block_compressed
+        correction_h2o_sto3g_convergence
+        correction_lih_sto3g_convergence
     )
 
     function(cdfci_add_regression_tests target variant)
@@ -196,13 +266,40 @@ if(BUILD_TESTING)
             if(ARGC GREATER 2)
                 set_tests_properties("${test_name}" PROPERTIES ENVIRONMENT "${ARGV2}")
             endif()
+            if(variant STREQUAL "openmp")
+                set_tests_properties("${test_name}" PROPERTIES PROCESSORS 2)
+            endif()
+            if(NOT test_case MATCHES "^correction_")
+                set_tests_properties("${test_name}" PROPERTIES LABELS molecular_regression)
+            endif()
+            if(test_case MATCHES "^correction_")
+                # Golden trajectories use one thread for both container types;
+                # separate correction unit tests exercise two-thread updates.
+                set_tests_properties("${test_name}" PROPERTIES
+                    ENVIRONMENT "OMP_NUM_THREADS=1;OMP_DYNAMIC=FALSE"
+                    LABELS "numerical_regression" PROCESSORS 1 TIMEOUT 60)
+            endif()
+            if(test_case MATCHES "_convergence$")
+                set_tests_properties("${test_name}" PROPERTIES
+                    LABELS "numerical_regression;convergence")
+            endif()
         endforeach()
     endfunction()
 
     cdfci_add_executable(cdfci_test test/test_system.cpp)
+    add_test(NAME cdfci.storage_capacity COMMAND cdfci_test -D --test-case=storage_capacity)
+    set_tests_properties(cdfci.storage_capacity PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/test")
     cdfci_add_regression_tests(cdfci_test serial)
 
     if(CDFCI_HAVE_OPENMP)
+        cdfci_add_openmp_executable(cdfci_test_fcidump_omp test/test_fcidump.cpp)
+        add_test(NAME cdfci.integrals.openmp COMMAND "$<TARGET_FILE:cdfci_test_fcidump_omp>")
+        set_tests_properties(
+            cdfci.integrals.openmp
+            PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=4;OMP_DYNAMIC=FALSE" PROCESSORS 4
+        )
+
         cdfci_add_openmp_executable(cdfci_test_omp test/test_system.cpp)
         cdfci_add_regression_tests(cdfci_test_omp openmp "OMP_NUM_THREADS=2")
     endif()
@@ -215,6 +312,22 @@ if(BUILD_TESTING)
         set(CDFCI_MPI_TEST_LAUNCHER_ARGS "")
         foreach(flag IN LISTS MPIEXEC_PREFLAGS)
             list(APPEND CDFCI_MPI_TEST_LAUNCHER_ARGS "--launcher-arg=${flag}")
+        endforeach()
+
+        cdfci_add_executable(cdfci_mpi_result_test test/test_mpi_result.cpp)
+        target_compile_definitions(cdfci_mpi_result_test PRIVATE CDFCI_ENABLE_MPI)
+        target_link_libraries(cdfci_mpi_result_test PRIVATE MPI::MPI_CXX)
+        if(CDFCI_HAVE_OPENMP)
+            target_link_libraries(cdfci_mpi_result_test PRIVATE OpenMP::OpenMP_CXX)
+        endif()
+        foreach(ranks 1 2)
+            add_test(NAME cdfci.mpi.result_metadata_${ranks}_rank
+                COMMAND "${MPIEXEC_EXECUTABLE}" "${MPIEXEC_NUMPROC_FLAG}" "${ranks}"
+                    ${MPIEXEC_PREFLAGS} "$<TARGET_FILE:cdfci_mpi_result_test>"
+                    ${MPIEXEC_POSTFLAGS} "${CMAKE_CURRENT_SOURCE_DIR}/data/h2o_sto3g_psi4.FCIDUMP")
+            set_tests_properties(cdfci.mpi.result_metadata_${ranks}_rank PROPERTIES
+                LABELS mpi PROCESSORS "${ranks}" RUN_SERIAL TRUE TIMEOUT 100
+                ENVIRONMENT "OMP_NUM_THREADS=2;OMP_DYNAMIC=false")
         endforeach()
 
         function(cdfci_add_mpi_regression_test name target ranks coordinates)
@@ -255,6 +368,24 @@ if(BUILD_TESTING)
         endif()
         cdfci_add_mpi_regression_test(invalid_block_size cdfci_mpi_serial 2 0
             --expect-error "num_coordinates should be at least 1")
+        cdfci_add_mpi_regression_test(single_rank_correction cdfci_mpi_serial 1 1
+            --energy-correction --serial-executable "$<TARGET_FILE:cdfci>" --compare-serial --tolerance 1e-10)
+        cdfci_add_mpi_regression_test(two_rank_correction cdfci_mpi_serial 2 1
+            --energy-correction --iterations 100)
+        cdfci_add_mpi_regression_test(two_rank_partial_report cdfci_mpi_serial 2 4
+            --iterations 105 --report-interval 10)
+        cdfci_add_mpi_regression_test(two_rank_partial_report_correction cdfci_mpi_serial 2 1
+            --energy-correction --iterations 105 --report-interval 10)
+        cdfci_add_mpi_regression_test(four_rank_correction cdfci_mpi_serial 4 4
+            --energy-correction --iterations 100)
+        if(CDFCI_HAVE_OPENMP)
+            cdfci_add_mpi_regression_test(two_rank_hybrid_correction cdfci_mpi 2 4
+                --energy-correction --threads 2 --iterations 100)
+            cdfci_add_mpi_regression_test(two_rank_hybrid_partial_report_correction cdfci_mpi 2 4
+                --energy-correction --threads 2 --iterations 105 --report-interval 10)
+            set_tests_properties(cdfci.mpi.two_rank_hybrid_correction
+                cdfci.mpi.two_rank_hybrid_partial_report_correction PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
     endif()
 endif()
 

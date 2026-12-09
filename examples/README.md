@@ -2,7 +2,7 @@
 
 This README focuses on a fast path to try the solvers and understand typical **inputs/outputs**.
 
-## 1) What’s included?
+## 1) What's included?
 
 * **Example JSON configs** for:
 
@@ -27,7 +27,7 @@ This README focuses on a fast path to try the solvers and understand typical **i
   * We provide a few example fcidump files in `../data/*.FCIDUMP`. You may also use your own FCIDUMP data file and specify the path.
 * Optional: OpenMP runtime for `cdfci_omp`.
 
-> If you don’t have the binaries yet, see the project’s top‑level **README** for Make instructions.
+> If you don’t have the binaries yet, see the project’s top‑level **README** for CMake build instructions.
 
 ---
 
@@ -44,6 +44,7 @@ This executes (in order):
 ```bash
 ../build/bin/cdfci            demo_input_cdfci.json
 ../build/bin/cdfci_omp        demo_input_cdfci.json
+../build/bin/cdfci            demo_input_energy_correction.json
 ../build/bin/cdfci            demo_input_mcdfci.json
 ../build/bin/cdfci_omp        demo_input_mcdfci.json
 ../build/bin/xcdfci           demo_input_xcdfci.json
@@ -181,7 +182,84 @@ calculation.
 
 * `hamiltonian`: choose `type` and molecule/model input.
 * `optimal_orbitals`: iterations/optimizer settings and output folder.
+  `init_iteration` must be `0`; restoring an orbital-optimization run is not
+  implemented.
 * `rdm`: control 1RDM/2RDM evaluation and method.
+  OptOrbFCI requires `compute_1RDM=true`, `compute_2RDM=true`, and
+  `spin_seperate=false` (the default).
+
+### Perturbation
+
+Single-state CDFCI supports two energy corrections:
+
+* **External PT2** estimates the truncation error from stored rows with zero
+  wavefunction coefficient (`c_i = 0`).
+* **Internal Olsen** estimates the remaining error within the current
+  wavefunction support (`c_i != 0`), using the Hamiltonian's HF determinant as
+  a fixed pivot.
+
+Run the example from `examples/`:
+
+```bash
+../build/bin/cdfci demo_input_energy_correction.json
+OMP_NUM_THREADS=2 ../build/bin/cdfci_omp demo_input_energy_correction.json
+```
+
+The example explicitly enables both corrections. Place the following options
+under `solver.cdfci`:
+
+```json
+{
+    "energy_correction": {
+        "external": true,
+        "internal": true,
+        "store_history": false
+    }
+}
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `external` | `false` | Enable external PT2 and diagonal caching |
+| `internal` | `false` | Also compute internal Olsen; requires `external=true` |
+| `store_history` | `false` | Retain correction snapshots at each report |
+
+For external PT2 alone, set `external=true` and omit `internal` or set it to
+`false`. With `external=false`, neither correction is evaluated.
+
+Both corrections use the solver's stored `Hc`; no final `Hc` reconstruction is
+performed. `solver.cdfci.z_threshold` controls Hc compression: `0` disables
+compression, as in this example. A nonzero threshold makes the external PT2
+estimate depend on compressed stored Hc.
+
+Corrections are evaluated at normal report points and at the end of the solve,
+including a final partial reporting interval. The progress table includes the
+external term, internal term, and corrected energy:
+
+```text
+corrected_energy = variational_energy + external_correction + internal_correction
+```
+
+`Result.energy` remains the variational energy. The final snapshot is available
+as `Result.energy_correction`; `Result.energy_correction_history` is populated
+only when `store_history=true`. Correction does not modify the wavefunction,
+coordinate selection, or RDM inputs. Finite results have `valid=true` and
+`status="unchecked"`; this indicates finiteness, not an accuracy guarantee or
+a variational bound.
+
+Enabling external correction automatically caches `H_ii`, adding one double
+(8 bytes) to each wavefunction table record. This applies to both internal and
+external stored rows. Correction history consumes additional memory only when
+requested.
+
+For MPI, set `solver.type="mpi_cdfci"` and put the same `energy_correction`
+object under `solver.mpi_cdfci`; its `z_threshold` controls compression.
+Single-state serial, OpenMP, and MPI runs support these corrections. MPI does
+not support RDM computation or wavefunction save/load.
+
+The old top-level `perturbation` configuration has been removed and is rejected
+with migration guidance. See the [energy-correction documentation](../doc/PERTURBATION_zh.md)
+for formulas, parallel implementation, and checkpoint details.
 
 ### Tools (`cdfci_tools`)
 

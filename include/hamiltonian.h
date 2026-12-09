@@ -66,14 +66,22 @@ public:
         return;
     }
 
-    virtual Column        get_column(Determinant<N> &det) const                                                                             = 0;
+    virtual Column        get_column(Determinant<N> &det, const NumericalType *cached_diagonal = nullptr) const                                                                             = 0;
     virtual Column        get_column_det(Determinant<N> &det) const                                                                         = 0;
     virtual void          get_column_val(Determinant<N> &det, typename Column::iterator col_begin, typename Column::iterator col_end) const = 0;
-    virtual Column        get_column_serial_part(Determinant<N> &det) const                                                                 = 0;
+    virtual Column        get_column_serial_part(Determinant<N> &det, const NumericalType *cached_diagonal = nullptr) const                                                                 = 0;
     virtual Column        get_column_parallel_part(Determinant<N> &det, int tid,
                                                    int nthreads) const                                                                      = 0;
     virtual NumericalType get_diagonal(Determinant<N> &det) const                                                                           = 0;
     virtual NumericalType get_entry(Determinant<N> &det1, Determinant<N> &det2) const                                                       = 0;
+
+    // New stored rows are connected to a known source determinant. Backends
+    // without an excitation-based diagonal formula retain the direct fallback.
+    virtual NumericalType get_connected_diagonal(const det_type &parent, det_type &target,
+                                                   NumericalType parent_diagonal) const
+    {
+        return get_diagonal(target);
+    }
 
     // virtual Column get_column(DeterminantDecoded<N>& det) const = 0;
     virtual Determinant<N> get_hartree_fock() const                                     = 0;
@@ -99,6 +107,38 @@ private:
     // Double excitation data structure.
     using DoubleExcitationEntry = std::pair<OrbitalPair, NumericalType>;
     std::vector<std::vector<DoubleExcitationEntry>> double_excitation; // norb * norb
+    bool shared_rhf_excitations = false;
+
+    // RHF stores only columns whose first source orbital is alpha. A beta
+    // source uses the same entries with both target spin bits flipped.
+    struct DoubleExcitationColumnView
+    {
+        const std::vector<DoubleExcitationEntry> &entries;
+        int spin_flip;
+
+        struct Iterator
+        {
+            std::vector<DoubleExcitationEntry>::const_iterator current;
+            int spin_flip;
+            DoubleExcitationEntry operator*() const
+            {
+                return {{current->first.first ^ spin_flip, current->first.second ^ spin_flip}, current->second};
+            }
+            Iterator &operator++() { ++current; return *this; }
+            bool operator!=(const Iterator &other) const { return current != other.current; }
+        };
+
+        Iterator begin() const { return {entries.begin(), spin_flip}; }
+        Iterator end() const { return {entries.end(), spin_flip}; }
+    };
+
+    DoubleExcitationColumnView double_excitation_column(Orbital i, Orbital j) const
+    {
+        if (!shared_rhf_excitations)
+            return {double_excitation[index(i, j)], 0};
+        const int spin_flip = i & 1;
+        return {double_excitation[index(i & ~1, j ^ spin_flip)], spin_flip};
+    }
 
     // Single excitation data structure.
     struct SingleExcitationEntry
@@ -155,7 +195,7 @@ public:
         threshold    = opt["threshold"];
         verbose      = opt["verbose"];
 
-        Fcidump fci(fcidump_path);
+        Fcidump fci(fcidump_path, Determinant<N>::det_size * Determinant<N>::size);
         init_HamiltonianMolecule(fci, threshold);
     }
 
@@ -177,29 +217,11 @@ public:
 
     void validate_option()
     {
-        if (norb <= 0)
-        {
-            throw std::invalid_argument("Number of spin-orbitals norb (" +
-                                        std::to_string(norb) + ") shoule be positive.");
-        }
-        if (nelec <= 0)
-        {
-            throw std::invalid_argument("Number of electrons nelec (" +
-                                        std::to_string(norb) + ") shoule be positive.");
-        }
-        if (norb < nelec)
-        {
-            throw std::invalid_argument(
-                "Number of spin-orbitals norb (" + std::to_string(norb) +
-                ") shoule be no less than the number of electrons nelec (" +
-                std::to_string(nelec) + ")");
-        }
-        if ((nelec + ms2) % 2 != 0)
-        {
-            throw std::invalid_argument("Required nelec (" + std::to_string(nelec) +
-                                        ") and ms2 (" + std::to_string(ms2) +
-                                        ") are not compatible.");
-        }
+        cdfci_fcidump_detail::validate_electron_sector(norb, nelec, ms2);
+        if (nelec == 0)
+            throw std::invalid_argument("CDFCI requires a positive number of electrons.");
+        if (norb > Determinant<N>::det_size * Determinant<N>::size)
+            throw std::invalid_argument("Number of spin-orbitals exceeds determinant storage capacity.");
     }
 
     static int read_norb(Option &option)
@@ -227,69 +249,75 @@ public:
     void construct_double_excitation(const Fcidump &fci, double threshold)
     {
         // Initialize
+        double_excitation.clear();
         double_excitation.resize(norb * norb);
+        shared_rhf_excitations = fci.uses_packed_rhf_integrals();
 
-        for (const auto &ij_entry : fci.two_body_integral)
+        auto append = [&](Orbital i, Orbital j, Orbital a, Orbital b,
+                          NumericalType integral_ijab)
         {
-            auto ij = ij_entry.first;
-            auto i  = ij.first;
-            auto j  = ij.second;
             if (i == j)
             {
-                continue; // <ii||ab> is always zero.
+                return; // <ii||ab> is always zero.
             }
+            const OrbitalPair ab{a, b};
 
-            for (const auto &ab_entry : ij_entry.second) // key = (a, b), value = integral
+            // opposite string, simply <ij|g|ab>. Note a > b and a < b are both
+            // allowed. i % 2 = 0 if i is alpha. i % 2 = 1 if i is beta.
+            if ((i % 2) ^ (j % 2))
             {
-                auto ab            = ab_entry.first;
-                auto a             = ab.first;
-                auto b             = ab.second;
-                auto integral_ijab = ab_entry.second;
-
-                // opposite string, simply <ij|g|ab>. Note a > b and a < b are both
-                // allowed. i % 2 = 0 if i is alpha. i % 2 = 1 if i is beta.
-                if ((i % 2) ^ (j % 2))
+                if (fabs(integral_ijab) > threshold)
                 {
-                    if (fabs(integral_ijab) > threshold)
-                    {
-                        double_excitation[index(i, j)].push_back(ab_entry);
-                    }
-                }
-                // same string, <ij||ab> = <ij|g|ab> - <ij|g|ba>
-                // only store a < b
-                else if (a < b)
-                {
-                    auto integral =
-                        integral_ijab -
-                        fci.get_two_body_integral(
-                            i, j, b, a); // Q: Why can not const fci? A: fixed. Cannot use
-                                         // [] for unordered_map.
-                    std::pair<OrbitalPair, NumericalType> ab_int{ab, integral};
-                    if (fabs(integral) > threshold)
-                    {
-                        double_excitation[index(i, j)].push_back(ab_int);
-                    }
-                }
-                else if ((b < a) && (fci.two_body_integral.at(ij).find({b, a}) ==
-                                     fci.two_body_integral.at(ij).end()))
-                {
-                    auto integral = -integral_ijab; // <ij|g|min(a,b) max(a,b)> = 0 but
-                                                    // <ij|g|max(a,b) min(a,b)> != 0
-                    std::pair<OrbitalPair, NumericalType> ab_int{{b, a}, integral};
-                    if (fabs(integral) > threshold)
-                    {
-                        double_excitation[index(i, j)].push_back(ab_int);
-                    }
+                    double_excitation[index(i, j)].push_back({ab, integral_ijab});
                 }
             }
+            // same string, <ij||ab> = <ij|g|ab> - <ij|g|ba>
+            // only store a < b
+            else if (a < b)
+            {
+                auto integral =
+                    integral_ijab -
+                    fci.get_two_body_integral(i, j, b, a);
+                std::pair<OrbitalPair, NumericalType> ab_int{ab, integral};
+                if (fabs(integral) > threshold)
+                {
+                    double_excitation[index(i, j)].push_back(ab_int);
+                }
+            }
+            else if ((b < a) && !fci.has_two_body_integral(i, j, b, a))
+            {
+                auto integral = -integral_ijab; // <ij|g|min(a,b) max(a,b)> = 0 but
+                                                // <ij|g|max(a,b) min(a,b)> != 0
+                std::pair<OrbitalPair, NumericalType> ab_int{{b, a}, integral};
+                if (fabs(integral) > threshold)
+                {
+                    double_excitation[index(i, j)].push_back(ab_int);
+                }
+            }
+        };
+        if (shared_rhf_excitations)
+        {
+            fci.for_each_rhf_spatial_integral([&](Orbital i, Orbital j, Orbital a, Orbital b,
+                                                 NumericalType integral)
+            {
+                append(2 * i, 2 * j, 2 * a, 2 * b, integral);
+                append(2 * i, 2 * j + 1, 2 * a, 2 * b + 1, integral);
+            });
         }
+        else
+            fci.for_each_two_body_integral(append);
         // Sort
         const auto comp = [](auto &x, auto &y)
         {
             return fabs(x.second) > fabs(y.second);
         };
-        for (auto &ij_column : double_excitation)
-            std::sort(ij_column.begin(), ij_column.end(), comp);
+        // Columns are independent. Use the full OpenMP team configured by the
+        // runtime; dynamic batches balance columns with different lengths.
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 8)
+#endif
+        for (int column = 0; column < static_cast<int>(double_excitation.size()); ++column)
+            std::sort(double_excitation[column].begin(), double_excitation[column].end(), comp);
 
         return;
     }
@@ -422,6 +450,49 @@ public:
         return value;
     }
 
+    NumericalType get_connected_diagonal(const det_type &parent, det_type &target,
+                                           NumericalType parent_diagonal) const override
+    {
+        std::array<Orbital, 2> removed{}, added{};
+        size_t nr = 0, na = 0;
+        for (int word = 0; word < N; ++word) {
+            auto old_bits = parent.repr[word] & ~target.repr[word];
+            auto new_bits = target.repr[word] & ~parent.repr[word];
+            while (old_bits) {
+                if (nr == removed.size()) return get_diagonal(target);
+                removed[nr++] = word * det_type::det_size + CTZ(old_bits);
+                old_bits &= old_bits - 1;
+            }
+            while (new_bits) {
+                if (na == added.size()) return get_diagonal(target);
+                added[na++] = word * det_type::det_size + CTZ(new_bits);
+                new_bits &= new_bits - 1;
+            }
+        }
+        if (nr != na) return get_diagonal(target);
+        auto pair = [&](Orbital i, Orbital j) {
+            return diagonal.two_body_integral[index(std::min(i, j), std::max(i, j))];
+        };
+        NumericalType delta = 0;
+        for (size_t changed = 0; changed < nr; ++changed)
+            delta += diagonal.one_body_integral[added[changed]] -
+                     diagonal.one_body_integral[removed[changed]];
+        // Interactions with unchanged occupied orbitals: O(nelec) for a
+        // single/double excitation, with no orbital-list allocation.
+        for (int word = 0; word < N; ++word) {
+            auto common = parent.repr[word] & target.repr[word];
+            while (common) {
+                const Orbital k = word * det_type::det_size + CTZ(common);
+                for (size_t changed = 0; changed < nr; ++changed)
+                    delta += pair(added[changed], k) - pair(removed[changed], k);
+                common &= common - 1;
+            }
+        }
+        if (nr == 2) delta += pair(added[0], added[1]) - pair(removed[0], removed[1]);
+        // Core energy and any Hamiltonian shift are already in the parent.
+        return parent_diagonal + delta;
+    }
+
     NumericalType get_entry(Determinant<N> &det1, Determinant<N> &det2) const
     {
         NumericalType  value    = 0.0;
@@ -459,7 +530,7 @@ public:
             OrbitalList ab_orbitals = (xor_det & det2).get_occupied_orbitals();
             Orbital     i           = ij_orbitals[0];
             Orbital     j           = ij_orbitals[1];
-            for (auto &entry : double_excitation[index(i, j)])
+            for (const auto entry : double_excitation_column(i, j))
             {
                 Orbital a = entry.first.first;
                 Orbital b = entry.first.second;
@@ -555,7 +626,7 @@ public:
         auto i = det.occupied_orbitals[idx_i];
         auto j = det.occupied_orbitals[idx_j];
         // Loop over all possible orbitals a, b
-        for (auto &entry : double_excitation[index(i, j)])
+        for (const auto entry : double_excitation_column(i, j))
         {
             auto a = entry.first.first;
             auto b = entry.first.second;
@@ -581,11 +652,14 @@ public:
         return;
     }
 
-    Column get_column(Determinant<N> &det) const
+    Column get_column(Determinant<N> &det, const NumericalType *cached_diagonal = nullptr) const
     {
         DeterminantDecoded<N> det_decoded(det);
         Column                result;
-        get_diagonal(det_decoded, result);
+        if (cached_diagonal)
+            result.push_back({det, *cached_diagonal});
+        else
+            get_diagonal(det_decoded, result);
         get_single_excitation(det_decoded, result);
         get_double_excitation(det_decoded, result);
         return result;
@@ -622,7 +696,7 @@ public:
             {
                 auto j = det_decoded.occupied_orbitals[idx_j];
                 // Loop over all possible orbitals a, b
-                for (auto &entry : double_excitation[index(i, j)])
+                for (const auto entry : double_excitation_column(i, j))
                 {
                     auto a = entry.first.first;
                     auto b = entry.first.second;
@@ -658,11 +732,14 @@ public:
         return result;
     }
 
-    Column get_column_serial_part(Determinant<N> &det) const
+    Column get_column_serial_part(Determinant<N> &det, const NumericalType *cached_diagonal = nullptr) const
     {
         DeterminantDecoded<N> det_decoded(det);
         Column                result;
-        get_diagonal(det_decoded, result);
+        if (cached_diagonal)
+            result.push_back({det, *cached_diagonal});
+        else
+            get_diagonal(det_decoded, result);
         get_single_excitation(det_decoded, result);
 
         return result;
@@ -712,22 +789,26 @@ public:
         auto n_alpha = (nelec + ms2) / 2;
         auto n_beta  = (nelec - ms2) / 2;
 
-        for (auto i_alpha = 0, i_beta = 0, i = 0; i < nelec; ++i)
+        int i_alpha = 0, i_beta = 0;
+        for (const auto &entry : sorted_orbital)
         {
-            auto orb = sorted_orbital[i].first;
-            // Alpha orbital
+            const auto orb = entry.first;
+            if (orb < 0 || orb >= norb)
+                throw std::invalid_argument("Orbital-energy index is outside the Hamiltonian orbital space.");
             if ((orb % 2 == 0) && i_alpha < n_alpha)
             {
                 hf.set_orbital(orb);
                 ++i_alpha;
             }
-            // Beta orbital
             else if ((orb % 2 == 1) && i_beta < n_beta)
             {
                 hf.set_orbital(orb);
                 ++i_beta;
             }
+            if (i_alpha == n_alpha && i_beta == n_beta) break;
         }
+        if (i_alpha != n_alpha || i_beta != n_beta)
+            throw std::invalid_argument("Orbital energies do not cover the requested electron spin sector.");
 
         return hf;
     }
@@ -1065,11 +1146,14 @@ public:
         return;
     }
 
-    Column get_column(Determinant<N> &det) const
+    Column get_column(Determinant<N> &det, const NumericalType *cached_diagonal = nullptr) const
     {
         DeterminantDecoded<N> det_decoded(det);
         Column                result;
-        get_diagonal(det_decoded, result);
+        if (cached_diagonal)
+            result.push_back({det, *cached_diagonal});
+        else
+            get_diagonal(det_decoded, result);
         // get_single_excitation(det, result);
         get_double_excitation(det_decoded, result);
         return result;
@@ -1143,11 +1227,14 @@ public:
         return result;
     }
 
-    Column get_column_serial_part(Determinant<N> &det) const
+    Column get_column_serial_part(Determinant<N> &det, const NumericalType *cached_diagonal = nullptr) const
     {
         DeterminantDecoded<N> det_decoded(det);
         Column                result;
-        get_diagonal(det_decoded, result);
+        if (cached_diagonal)
+            result.push_back({det, *cached_diagonal});
+        else
+            get_diagonal(det_decoded, result);
 
         return result;
     }

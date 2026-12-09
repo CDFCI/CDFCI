@@ -30,10 +30,12 @@
 #include <istream>
 #include <ostream>
 #include <type_traits>
+#include <limits>
+#include <vector>
 
 /* version */
 #define CDFCI_VERSION_MAJOR 1 // for incompatible API changes
-#define CDFCI_VERSION_MINOR 1 // for adding functionality in a backwards-compatible manner
+#define CDFCI_VERSION_MINOR 2 // for adding functionality in a backwards-compatible manner
 #define CDFCI_VERSION_PATCH 0 // for backwards-compatible bug fixes
 
 /* macros */
@@ -226,6 +228,26 @@ inline bool load(std::istream& is, T& obj) {
     }
 }
 
+// A scalar snapshot; history storage is explicitly opt-in.
+struct EnergyCorrectionResult {
+    std::string estimator = "stored_hc";
+    size_t iteration = 0;
+    NumericalType variational_energy = std::numeric_limits<NumericalType>::quiet_NaN();
+    NumericalType internal_correction = std::numeric_limits<NumericalType>::quiet_NaN();
+    NumericalType external_correction = std::numeric_limits<NumericalType>::quiet_NaN();
+    NumericalType corrected_energy = std::numeric_limits<NumericalType>::quiet_NaN();
+    // A missing diagnostic must not look like a zero (converged) residual.
+    NumericalType internal_residual_norm = std::numeric_limits<NumericalType>::quiet_NaN();
+    NumericalType stored_residual_norm = std::numeric_limits<NumericalType>::quiet_NaN();
+    bool internal_valid = false;
+    bool external_valid = false;
+    bool valid = false;
+    bool compressed_z = false;
+    std::string status = "not_evaluated";
+    size_t diagonal_evaluations = 0;
+    double seconds = 0.0;
+};
+
 // --------- Result struct ---------
 struct Result {
     NumericalType energy = 0.0;
@@ -233,9 +255,16 @@ struct Result {
     size_t iterations = 0;
     size_t report_interval = 0;
     std::vector<NumericalType> energy_history;
+    size_t hamiltonian_columns = 0;
+    std::vector<size_t> hamiltonian_columns_history;
     std::vector<size_t> x_size_history;
     std::vector<size_t> z_size_history;
     std::vector<double> time_history;
+    EnergyCorrectionResult energy_correction;
+    std::vector<EnergyCorrectionResult> energy_correction_history;
+    double energy_correction_seconds = 0.0;
+    size_t energy_correction_evaluations = 0;
+    bool converged = false;
 };
 
 #endif

@@ -1,0 +1,29 @@
+{
+    "verbose": 0,
+    "max_memory": 0.005,
+    "hamiltonian": {
+        "type": "molecule",
+        "molecule": {
+            "fcidump_path": "../data/h2o_sto3g_psi4.FCIDUMP",
+            "threshold": 0,
+            "verbose": 0
+        }
+    },
+    "solver": {
+        "type": "cdfci",
+        "cdfci": {
+            "num_iterations": 101,
+            "report_interval": 25,
+            "num_coordinates": 4,
+            "stopping_dx_threshold": 0,
+            "z_threshold": 0.001,
+            "z_threshold_search": false,
+            "verbose": 0,
+            "energy_correction": {
+                "external": true,
+                "internal": true,
+                "store_history": true
+            }
+        }
+    }
+}

@@ -1,0 +1,27 @@
+{
+  "fci_energy": -7.882324378883488,
+  "runs": [
+    {
+      "converged": true,
+      "corrected_energy": -7.88232437888348,
+      "iterations": 512,
+      "mode": "raw",
+      "variational_energy": -7.88232437888348
+    },
+    {
+      "converged": true,
+      "corrected_energy": -7.88232437888348,
+      "iterations": 512,
+      "mode": "pt2",
+      "variational_energy": -7.88232437888348
+    },
+    {
+      "converged": true,
+      "corrected_energy": -7.88232437888348,
+      "iterations": 512,
+      "mode": "pt2_olsen",
+      "variational_energy": -7.88232437888348
+    }
+  ],
+  "system": "lih_sto3g"
+}

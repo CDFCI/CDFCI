@@ -131,27 +131,31 @@ public:
         {
         case 1:
         {
-            CDFCIProgram<1> cdfci(driver.opt, fci);
-            cdfci.print_header();
-            return cdfci.run();
+            return with_cdfci_program<1>(driver.opt, [](auto &cdfci) {
+                cdfci.print_header();
+                return cdfci.run();
+            }, fci);
         }
         case 2:
         {
-            CDFCIProgram<2> cdfci(driver.opt, fci);
-            cdfci.print_header();
-            return cdfci.run();
+            return with_cdfci_program<2>(driver.opt, [](auto &cdfci) {
+                cdfci.print_header();
+                return cdfci.run();
+            }, fci);
         }
         case 3:
         {
-            CDFCIProgram<3> cdfci(driver.opt, fci);
-            cdfci.print_header();
-            return cdfci.run();
+            return with_cdfci_program<3>(driver.opt, [](auto &cdfci) {
+                cdfci.print_header();
+                return cdfci.run();
+            }, fci);
         }
         case 4:
         {
-            CDFCIProgram<4> cdfci(driver.opt, fci);
-            cdfci.print_header();
-            return cdfci.run();
+            return with_cdfci_program<4>(driver.opt, [](auto &cdfci) {
+                cdfci.print_header();
+                return cdfci.run();
+            }, fci);
         }
         default:
             throw std::invalid_argument(
@@ -264,11 +268,7 @@ void CDFCIDriverFacade::set_max_load_factor(double x) {
 
 Result CDFCIDriverFacade::run() {
     CDFCIProgramDriver cdfci_driver(opt_);
-    auto res = cdfci_driver.run();
-
-    Result out;
-    out.energy = res.energy;
-    return out;
+    return cdfci_driver.run();
 }
 
 #endif

@@ -244,7 +244,8 @@ public:
     void pack(H &h,
               const std::vector<det_type> &selected,
               std::vector<std::vector<unsigned char>> &send_buffers,
-              std::vector<std::vector<std::vector<unsigned char>>> &thread_send_buffers) const
+              std::vector<std::vector<std::vector<unsigned char>>> &thread_send_buffers,
+              const std::vector<double> *diagonals = nullptr) const
     {
         if (send_buffers.size() != static_cast<size_t>(mpi_size))
             send_buffers.resize(static_cast<size_t>(mpi_size));
@@ -271,7 +272,7 @@ public:
                 // double-excitation part, so assign them to one deterministic rank.
                 if (mpi_rank == static_cast<int>(p % static_cast<size_t>(mpi_size)))
                 {
-                    typename H::Column serial_column = h.get_column_serial_part(source);
+                    typename H::Column serial_column = h.get_column_serial_part(source, diagonals ? &(*diagonals)[p] : nullptr);
                     pack_column(serial_column, selected_index, send_buffers);
                 }
 
@@ -314,7 +315,7 @@ public:
                 if (tid == 0
                     && mpi_rank == static_cast<int>(p % static_cast<size_t>(mpi_size)))
                 {
-                    typename H::Column serial_column = h.get_column_serial_part(source);
+                    typename H::Column serial_column = h.get_column_serial_part(source, diagonals ? &(*diagonals)[p] : nullptr);
                     pack_column(serial_column, selected_index, local_send_buffers);
                 }
 
@@ -341,6 +342,7 @@ template <typename W>
 class HashUpdateBatch
 {
     using Det = typename W::key_type;
+    using count_delta_type = typename W::count_delta_type;
     struct Entry
     {
         double x = 0.0;
@@ -356,7 +358,7 @@ class HashUpdateBatch
         std::vector<size_t> offsets;
         std::vector<double> exact_z;
         std::vector<Det> kept;
-        long long z_count_delta = 0;
+        count_delta_type z_count_delta = 0;
     };
     std::vector<Shard> shards_;
     int worker_count_ = 1;
@@ -515,7 +517,7 @@ public:
         for (int s = 0; s < shard_count; ++s)
         {
             auto &shard = shards_[static_cast<size_t>(s)];
-            long long count_delta = 0;
+            count_delta_type count_delta = 0;
             for (const auto &item : shard.pending)
             {
                 const auto &entry = item.second;
@@ -536,10 +538,10 @@ public:
             shard.z_count_delta = count_delta;
         }
         // All shard writes have finished; apply their combined size_z change once.
-        long long z_count_delta = 0;
+        count_delta_type z_count_delta = 0;
         for (const auto &shard : shards_)
             z_count_delta += shard.z_count_delta;
-        wf.local_commit_z_count_delta(z_count_delta);
+        wf.apply_z_count_delta(z_count_delta);
         // Insert candidates after the parallel loop; the set has no lock.
         size_t writes = 0;
         for (const auto &shard : shards_)

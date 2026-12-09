@@ -1,0 +1,46 @@
+{
+    "absolute_tolerance": 1e-11,
+    "reports": [
+        {
+            "iteration": 25,
+            "variational_energy": -75.6335770396566,
+            "external_correction": -0.08908007329533138,
+            "internal_correction": -4.623166865321573e-05,
+            "corrected_energy": -75.72270334462058,
+            "internal_residual_norm": 0.01328109781322684
+        },
+        {
+            "iteration": 50,
+            "variational_energy": -75.65836919980983,
+            "external_correction": -0.0574379704588802,
+            "internal_correction": -0.00046704978655680003,
+            "corrected_energy": -75.71627422005525,
+            "internal_residual_norm": 0.04069122395433377
+        },
+        {
+            "iteration": 75,
+            "variational_energy": -75.67001197213975,
+            "external_correction": -0.044742268123623266,
+            "internal_correction": -0.0006662691054459289,
+            "corrected_energy": -75.71542050936883,
+            "internal_residual_norm": 0.04955845016723695
+        },
+        {
+            "iteration": 100,
+            "variational_energy": -75.68023183064855,
+            "external_correction": -0.03417850133487681,
+            "internal_correction": -0.0011131202523070203,
+            "corrected_energy": -75.71552345223574,
+            "internal_residual_norm": 0.06408330396515385
+        },
+        {
+            "iteration": 101,
+            "variational_energy": -75.68069921615054,
+            "external_correction": -0.03374441481832188,
+            "internal_correction": -0.0011170103852284582,
+            "corrected_energy": -75.71556064135409,
+            "internal_residual_norm": 0.06421146285356037
+        }
+    ],
+    "pt2_denominator": "current_rayleigh_energy"
+}

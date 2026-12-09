@@ -320,16 +320,20 @@ public:
     // Build H[I,I] once in row-major order. Serial block updates and MPI
     // scalar updates use the same entries and determinant ordering.
     static std::vector<double> build_hii(
-        const H &h, const std::vector<key_type> &selected)
+        const H &h, const std::vector<key_type> &selected,
+        const std::vector<double> *diagonals = nullptr)
     {
         const size_t n = selected.size();
+        if (diagonals && diagonals->size() != n)
+            throw std::invalid_argument("Selected diagonal count does not match block size.");
         std::vector<double> hii(n * n, 0.0);
         for (size_t i = 0; i < n; ++i)
             for (size_t j = 0; j <= i; ++j)
             {
                 key_type det_i = selected[i];
                 key_type det_j = selected[j];
-                const double value = h.get_entry(det_i, det_j);
+                const double value = (i == j && diagonals)
+                    ? (*diagonals)[i] : h.get_entry(det_i, det_j);
                 hii[i * n + j] = value;
                 hii[j * n + i] = value;
             }
@@ -461,8 +465,20 @@ public:
             auto x   = vecmath::slice_first_half(det_picked.second);
             auto z   = vecmath::slice_second_half(det_picked.second);
             auto g   = vec_xz.get_grad(x, z);
-            auto dA  = precomputed_hii ? (*precomputed_hii)[p * n + p]
-                                       : h.get_diagonal(det);
+            double dA;
+            if (precomputed_hii) {
+                dA = (*precomputed_hii)[p * n + p];
+            } else if constexpr (W::cache_hii) {
+                const double cached = det_picked.second[2];
+                dA = cached;
+                if (std::isnan(dA)) {
+                    dA = vec_xz.local_get_value_or_zero(det)[2];
+                    if (std::isnan(dA)) dA = h.get_diagonal(det);
+                    det_picked.second[2] = dA;
+                }
+            } else {
+                dA = h.get_diagonal(det);
+            }
             ++p;
 
             data_type result;
@@ -527,9 +543,19 @@ public:
         {
             std::vector<typename W::key_type> selected;
             selected.reserve(n);
-            for (const auto &det : det_list)
+            std::vector<double> diagonals;
+            for (auto &det : det_list) {
                 selected.push_back(det.first);
-            owned_hii = this->build_hii(h, selected);
+                if constexpr (W::cache_hii) {
+                    auto &diagonal = det.second[2];
+                    if (std::isnan(diagonal)) {
+                        diagonal = vec_xz.local_get_value_or_zero(det.first)[2];
+                        if (std::isnan(diagonal)) diagonal = h.get_diagonal(det.first);
+                    }
+                    diagonals.push_back(diagonal);
+                }
+            }
+            owned_hii = this->build_hii(h, selected, W::cache_hii ? &diagonals : nullptr);
             precomputed_hii = &owned_hii;
         }
         size_t i = 0;

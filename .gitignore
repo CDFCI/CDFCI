@@ -10,3 +10,5 @@ python/*.so
 
 data/*.fcidump
 papers/**/*.fcidump
+test/cdfci_test_fcidump
+test/cdfci_test_fcidump_omp
