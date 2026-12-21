@@ -5,7 +5,37 @@ This project follows [Semantic Versioning](https://semver.org/) and Git Flow bra
 
 ---
 
-## [v1.2.0] - Unreleased
+## [v1.2.1] - 2026-12-21
+
+### Screen z updates using updated total coefficients
+
+* At positive thresholds, use the updated total source coefficient `x_i_new`
+  instead of the step `dx_i` to decide whether to update `z`. The increment
+  remains `H_ji * dx_i`.
+* For missing rows and stored rows with both `x = 0` and `z = 0`, require
+  `max_norm(scale * H_ji * x_i_new) > z_threshold`.
+* Always update rows with nonzero `x` or `z`. In MPI, screen each source
+  contribution before accumulating it.
+
+### Zero-threshold optimization
+
+* At `z_threshold = 0`, disable compression and apply every nonzero increment,
+  even when the updated source coefficient is zero. Skip empty row insertions
+  for zero increments.
+* Select the `Compressed` specialization of `update_z_impl` and `prepare_impl`
+  before the loop. `if constexpr` removes threshold checks from the
+  uncompressed loop at compile time.
+
+### Tests
+
+* Add serial, OpenMP, multi-state and MPI regression tests for screening,
+  cancellation and nonzero counts. Check that `z = Hx` at zero threshold.
+* Update the N2 reference energy for `tau = 0.01` to `-109.268271967727`
+  and keep the tolerance at `2e-5`.
+
+---
+
+## [v1.2.0]
 
 ### Added
 

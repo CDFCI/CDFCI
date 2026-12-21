@@ -50,13 +50,18 @@ int main(int argc, char *argv[])
     catch (const std::exception &e)
     {
 #ifdef CDFCI_ENABLE_MPI
-        if (cdfci_mpi::is_io_root())
-        {
-#endif
+        // A failure on another rank can abort root before root throws. Report
+        // locally so the original exception is not lost behind MPI_ABORT.
+        char host[MPI_MAX_PROCESSOR_NAME];
+        int host_length = 0;
+        MPI_Get_processor_name(host, &host_length);
+        std::cerr << "\nERROR [rank " << cdfci_mpi::rank() << " on "
+                  << std::string(host, host_length) << "]: " << e.what() << std::endl;
+#else
         std::cerr << std::endl
                   << "ERROR: " << e.what() << std::endl;
+#endif
 #ifdef CDFCI_ENABLE_MPI
-        }
         MPI_Abort(MPI_COMM_WORLD, 1);
 #endif
         return 1;

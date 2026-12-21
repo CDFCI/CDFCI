@@ -257,10 +257,12 @@ TEST_CASE("zero updates and cancellation retain exact counts and capacity checks
     for (double threshold : {0.0, 2.0}) {
         for (double dx : {1.0, -1.0}) {
             fragment.clear();
-            wf.update_z(column, dx, ham, det, 1, fragment, threshold);
-            CHECK(fragment.z_count_delta() == (dx > 0 ? 1 : -1));
+            wf.update_z(column, dx, dx, ham, det, 1, fragment, threshold);
+            const int expected_delta = threshold < 1.0 ? (dx > 0 ? 1 : -1) : 0;
+            CHECK(fragment.z_count_delta() == expected_delta);
             wf.apply_z_count_delta(fragment.z_count_delta());
-            CHECK(wf.size_z() == (dx > 0 ? 1 : 0));
+            CHECK(wf.size_z() == (threshold < 1.0 && dx > 0 ? 1 : 0));
+            CHECK(fragment.size() == (threshold < 1.0 ? 1 : 0));
         }
     }
     wf.reinsert_new_z(det, 1);
@@ -274,6 +276,130 @@ TEST_CASE("zero updates and cancellation retain exact counts and capacity checks
     CHECK(full.size_x() == 0);
     CHECK(full.size_z() == 0);
     CHECK_THROWS_AS(full.check_overflow(), std::overflow_error);
+}
+
+TEST_CASE("stored zero rows require the same threshold as missing rows") {
+    struct Diagonal {
+        double get_connected_diagonal(const int &, int &, double) const { return 1; }
+    } ham;
+    const auto run = [&](auto cached) {
+        using W = WaveFunction<CachedTable, 1, decltype(cached)::value>;
+        struct Case { double x_new, dx, scale, threshold; bool admitted; };
+        for (const auto &test : {Case{1, 0.25, 1, 0.5, true},
+                                 Case{0.25, 1, 1, 0.5, false},
+                                 Case{0.5, 1, 1, 0.5, false},
+                                 Case{-0.75, -0.25, 1, 0.5, true},
+                                 Case{0.25, 0.25, 2, 0.5, false},
+                                 Case{0.25, 0.25, 3, 0.5, true},
+                                 Case{1, 0, 1, 0.5, true},
+                                 Case{0, 1, 1, 0.5, false},
+                                 Case{0, 0, 1, 0, false},
+                                 Case{1, 0, 1, 0, false},
+                                 Case{0, -1, 1, 0, true},
+                                 Case{0.25, 0.25, 1, 0, true}}) {
+            W wf(64);
+            int zero = 0, external = 1, internal = 2, missing = 3;
+            wf.update_x(zero, 0);
+            wf.local_add_z(external, 1);
+            wf.update_x(internal, 1);
+            wf.set_scale(test.scale);
+            typename W::wff_type fragment;
+            std::vector<std::pair<int, double>> column{
+                {zero, 1}, {external, 1}, {internal, 1}, {missing, 1}};
+            const auto exact_z = wf.update_z(column, test.dx, test.x_new, ham, internal, 1,
+                                             fragment, test.threshold);
+            wf.apply_z_count_delta(fragment.z_count_delta());
+            wf.update_xz(fragment.get_xz());
+            CHECK(wf.local_get_value_or_zero(zero)[1] == (test.admitted ? test.dx : 0));
+            CHECK(wf.local_get_value_or_zero(missing)[1] == (test.admitted ? test.dx : 0));
+            CHECK(wf.local_get_value_or_zero(external)[1] == 1 + test.dx);
+            CHECK(wf.local_get_value_or_zero(internal)[1] == test.dx);
+            CHECK(wf.size() == (test.admitted ? 4 : 3));
+            CHECK(wf.size_x() == 1);
+            CHECK(wf.size_z() == (1 + test.dx != 0) + (test.dx != 0 ? (test.admitted ? 3 : 1) : 0));
+            CHECK(fragment.size() == (test.admitted ? 4 : 2));
+            CHECK(wf.get_xz() == test.dx);
+            CHECK(exact_z == 1);
+        }
+    };
+    run(std::false_type{});
+    run(std::true_type{});
+}
+
+TEST_CASE("zero threshold preserves Hx after cancellation and removal of a source") {
+    struct Hamiltonian {
+        using Column = std::vector<std::pair<int, double>>;
+        int nelec = 2;
+        Column get_column(const int &det, const double * = nullptr) const {
+            return {{det, 0}, {2, 1}};
+        }
+        Column get_column_serial_part(const int &det, const double * = nullptr) const {
+            return get_column(det);
+        }
+        Column get_column_parallel_part(const int &, int, int) const { return {}; }
+    } ham;
+    using W = WaveFunction<CachedTable, 1, false>;
+    W wf(64);
+    W::wff_type updates, fragment;
+    updates.push_back(0, {1, 0});
+    updates.push_back(1, {-1, 0});
+    wf.update_coordinate(updates, ham, fragment, 0);
+    CHECK(wf.local_get_value_or_zero(2)[1] == 0);
+    updates.clear();
+    updates.push_back(0, {-1, 0});
+    wf.update_coordinate(updates, ham, fragment, 0);
+    CHECK(wf.local_get_value_or_zero(2)[1] == -1);
+    CHECK(wf.size_z() == 1);
+}
+
+TEST_CASE("coordinate batches screen stored zero rows in every state") {
+    struct Hamiltonian {
+        using Column = std::vector<std::pair<int, double>>;
+        int nelec = 2;
+        double get_diagonal(const int &) const { return 0; }
+        double get_connected_diagonal(const int &, const int &, double) const { return 0; }
+        Column get_column(const int &det, const double * = nullptr) const {
+            return {{det, 0}, {2, 0.25}, {3, 0.25}};
+        }
+        Column get_column_serial_part(const int &det, const double * = nullptr) const {
+            return get_column(det);
+        }
+        Column get_column_parallel_part(const int &, int, int) const { return {}; }
+    } ham;
+    const auto run = [&](auto states) {
+        using W = WaveFunction<CachedTable, decltype(states)::value>;
+        for (int coordinates : {1, 2}) {
+            for (double old_coefficient : {0.0, 3.0}) {
+                W wf(64);
+                int zero = 2, external = 3;
+                typename W::data_type coefficient{};
+                if constexpr (W::NSTATES_val == 1) coefficient = 1;
+                else coefficient[1] = 1;
+                wf.update_x(zero, {});
+                wf.local_add_z(external, coefficient);
+                typename W::wff_type updates, fragment;
+                for (int source = 0; source < coordinates; ++source) {
+                    wf.update_x(source, vecmath::multiply(coefficient, old_coefficient));
+                    typename W::mapped_type value{};
+                    vecmath::assign_first_half(value, coefficient);
+                    updates.push_back(source, value);
+                }
+                wf.update_coordinate(updates, ham, fragment, 0.5);
+                CHECK(vecmath::max_norm(vecmath::slice_second_half(wf.local_get_value_or_zero(zero))) ==
+                      (old_coefficient == 0 ? 0 : 0.25 * coordinates));
+                CHECK(vecmath::max_norm(vecmath::slice_second_half(wf.local_get_value_or_zero(external))) ==
+                      1 + 0.25 * coordinates);
+                CHECK(wf.size_x() == coordinates);
+                CHECK(wf.size_z() == (old_coefficient == 0 ? 1 : 2));
+                CHECK(wf.size() == coordinates + 2);
+                bool zero_candidate = false;
+                for (const auto &candidate : fragment) zero_candidate |= candidate.first == zero;
+                CHECK(zero_candidate == (old_coefficient != 0));
+            }
+        }
+    };
+    run(std::integral_constant<int, 1>{});
+    run(std::integral_constant<int, 2>{});
 }
 
 TEST_CASE("parallel coordinate batches commit signed nonzero count changes") {

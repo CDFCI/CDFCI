@@ -348,7 +348,7 @@ class HashUpdateBatch
         double x = 0.0;
         double old_z = 0.0;
         double dz = 0.0;
-        bool nonzero_contribution = false;
+        bool keep = false;
     };
     using Map = robin_hood::unordered_flat_map<Det, Entry,
                                               typename W::hasher, typename W::key_equal>;
@@ -367,8 +367,23 @@ public:
     static constexpr size_t record_bytes = ColumnRecord<Det>::bytes;
 
     size_t prepare(const std::vector<unsigned char> &records,
-                   const std::vector<double> &dx, double scale,
+                   const std::vector<double> &dx,
+                   const std::vector<double> &x_new, double scale, double threshold,
                    const W &wf, int workers, std::vector<double> &exact_z)
+    {
+        if (threshold == 0.0)
+            return prepare_impl<false>(records, dx, x_new, scale, threshold, wf, workers, exact_z);
+        if (x_new.size() != dx.size())
+            throw std::runtime_error("MPI hash batch coefficient size mismatch.");
+        return prepare_impl<true>(records, dx, x_new, scale, threshold, wf, workers, exact_z);
+    }
+
+private:
+    template <bool Compressed>
+    size_t prepare_impl(const std::vector<unsigned char> &records,
+                        const std::vector<double> &dx,
+                        const std::vector<double> &x_new, double scale, double threshold,
+                        const W &wf, int workers, std::vector<double> &exact_z)
     {
         if (records.size() % record_bytes != 0)
             throw std::runtime_error("Corrupted MPI hash batch record size.");
@@ -478,18 +493,25 @@ public:
                 auto &entry = insertion.first->second;
                 if (insertion.second)
                 {
-                    // Read x and old z once per target; x is needed for every
-                    // H_jp * x[j], while old z is needed by flush's keep rule.
+                    // Snapshot target x and z before applying the batch.
                     auto value = wf.local_get_value_or_zero(det);
                     entry.x = value[0];
                     entry.old_z = value[1];
                 }
-                double dz = hij * dx[static_cast<size_t>(p)];
-                entry.dz += dz;
-                // At zero threshold, keep a candidate if any contribution was
-                // nonzero, even when the final summed dz cancels to zero.
-                entry.nonzero_contribution |= std::fabs(scale * dz) > 0.0;
-                shard.exact_z[static_cast<size_t>(p)] += hij * entry.x;
+                const size_t source = static_cast<size_t>(p);
+                const double dz = hij * dx[source];
+                bool keep = entry.x != 0.0 || entry.old_z != 0.0;
+                if constexpr (Compressed)
+                    keep = keep || std::fabs(scale * (hij * x_new[source])) > threshold;
+                else
+                    keep = keep || dz != 0.0;
+                if (keep)
+                {
+                    entry.dz += dz;
+                    entry.keep = true;
+                }
+                // Exact selected z uses every received matrix element.
+                shard.exact_z[source] += hij * entry.x;
             }
         }
         size_t unique = 0;
@@ -503,11 +525,12 @@ public:
         return unique;
     }
 
+public:
     // Apply each target's accumulated dz, then return the number of targets
     // written. Keep candidate-set insertion and the shared z count update until
     // all shard writes have finished.
     template <typename CandidateSet>
-    size_t flush(W &wf, double scale, double threshold, CandidateSet &candidates)
+    size_t flush(W &wf, CandidateSet &candidates)
     {
         const int shard_count = static_cast<int>(shards_.size());
         // Serial containers may be used with OpenMP column generation too.
@@ -521,12 +544,8 @@ public:
             for (const auto &item : shard.pending)
             {
                 const auto &entry = item.second;
-                // Keep entries with nonzero x or old z. At zero threshold,
-                // preserve a candidate even if its contributions cancel.
-                bool keep = entry.x != 0.0 || entry.old_z != 0.0
-                         || (threshold == 0.0 ? entry.nonzero_contribution
-                                              : std::fabs(scale * entry.dz) > threshold);
-                if (keep)
+                // Admission was decided per source during prepare().
+                if (entry.keep)
                 {
                     Det det = item.first;
                     // Each target belongs to one shard, so its table update

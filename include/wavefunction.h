@@ -89,8 +89,13 @@ public:
         capacity_ = capacity;
     }
 
+    WaveFunctionBase(const WaveFunctionBase &) = default;
+    WaveFunctionBase &operator=(const WaveFunctionBase &) = default;
+    WaveFunctionBase(WaveFunctionBase &&) = default;
+    WaveFunctionBase &operator=(WaveFunctionBase &&) = default;
+
     /* Destructor */
-    virtual ~WaveFunctionBase() {}
+    virtual ~WaveFunctionBase() = default;
 
     virtual void clear()
     {
@@ -393,9 +398,6 @@ public:
         : Base(capacity_)
     { max_load_factor_ = max_load_factor;}
 
-    /* Destructor */
-    virtual ~WaveFunction() {}
-
     void clear() override
     {
         Base::clear();
@@ -593,7 +595,7 @@ public:
     }
 
     /* Update x or z */
-    void update_x(key_type &det, data_type dx)
+    data_type update_x(key_type &det, data_type dx)
     {
         const auto vec_xz = add_x_entry(det, dx);
 
@@ -621,7 +623,7 @@ public:
         add_assign_first_half(new_value, dx);
         this->apply_x_count_delta(static_cast<int>(!is_zero_on_first_half(new_value)) -
                                  static_cast<int>(!is_zero_on_first_half(vec_xz)));
-        return;
+        return slice_first_half(new_value);
     }
 
     // Update z and store the updated wavefunction into sub_xz.
@@ -632,12 +634,27 @@ public:
     // itself, to avoid confliction. dot_product_ and size_
     // of *this need to be updated outside this function.
     //   Assume sub_xz is properly initialized.
-    //   New z is inserted only if abs(z) > z_threshould.
+    //   At zero threshold, apply every nonzero increment, even if x_new is zero.
+    // Otherwise, missing rows and stored rows with zero x and z require
+    // max_norm(scale * H_ji * x_i_new) > z_threshold.
+    // Rows with nonzero x or z are always updated.
+    // Applied increments remain H_ji * dx_i.
     template<typename C, typename H>
-    data_type update_z(C &column, data_type dx, H &ham,
+    data_type update_z(C &column, data_type dx, data_type x_new, H &ham,
                   const key_type &parent, NumericalType parent_diagonal,
                   wff_type &sub_xz,
                   NumericalType z_threshold = 0.0)
+    {
+        if (z_threshold == 0.0)
+            return update_z_impl<false>(column, dx, x_new, ham, parent, parent_diagonal, sub_xz, z_threshold);
+        return update_z_impl<true>(column, dx, x_new, ham, parent, parent_diagonal, sub_xz, z_threshold);
+    }
+
+private:
+    template<bool Compressed, typename C, typename H>
+    data_type update_z_impl(C &column, data_type dx, data_type x_new, H &ham,
+                            const key_type &parent, NumericalType parent_diagonal,
+                            wff_type &sub_xz, NumericalType z_threshold)
     {
         data_type new_z = {}; // Store the recalculated z_i.
         data_matrix_type delta_xz = {};
@@ -654,7 +671,8 @@ public:
             add_assign_second_half(vec_xz, dz);
             add_assign_second_half(val_new, dz);
 
-            count_delta_type new_element = 1;
+            count_delta_type new_element =
+                static_cast<int>(!is_zero_on_second_half(val_new));
             auto update_functor = [&, dz](mapped_type &val) {
                 if constexpr (CACHE_HII) {
                     if (std::isnan(val[2]))
@@ -666,8 +684,12 @@ public:
                 vec_xz = val;
                 return false;
             };
-            auto dz_norm = max_norm(multiply(dz, scale));
-            if (dz_norm > z_threshold)
+            // With no compression, only avoid creating empty rows for a zero dz.
+            // The existing-row path below still reads x for exact selected z.
+            bool allow_insert = new_element != 0;
+            if constexpr (Compressed)
+                allow_insert = max_norm(multiply(multiply(x_new, h), scale)) > z_threshold;
+            if (allow_insert)
             {
                 // Only a missing row needs a new diagonal.
                 if constexpr (CACHE_HII) {
@@ -691,8 +713,15 @@ public:
             }
             else
             {
-                bool exist_z_flag = update_fn(data_, det, update_functor);
-                if (exist_z_flag)
+                bool updated = false;
+                update_fn(data_, det, [&](mapped_type &val) {
+                    if (is_zero_on_first_half(val) && is_zero_on_second_half(val))
+                        return false;
+                    update_functor(val);
+                    updated = true;
+                    return false;
+                });
+                if (updated)
                 {
                     sub_xz.add_z_count_delta(new_element);
                     if constexpr (NSTATES == 1) {
@@ -718,6 +747,7 @@ public:
         return new_z;
     }
 
+public:
     template<typename H>
     void update_coordinate(wff_type &det_picked, H &h,
                            wff_type &sub_xz,
@@ -726,13 +756,17 @@ public:
         // Initialize sub_xz
         sub_xz.clear();
 
+        // Reuse update_x's existing lookup to snapshot the new source coefficients.
+        std::vector<data_type> x_new_I;
+        if (z_threshold != 0.0) x_new_I.reserve(det_picked.size());
         // For (det, dx) in det_picked, update x[det] += dx
         for (const auto &keyval : det_picked)
         {
             key_type det = keyval.first;
             data_type dx = slice_first_half(keyval.second);
 
-            update_x(det, dx);
+            const auto new_x = update_x(det, dx);
+            if (z_threshold != 0.0) x_new_I.push_back(new_x);
             if constexpr (CACHE_HII) {
                 if (!std::isnan(keyval.second[2]))
                     update_fn(data_, det, [&](auto &value) {
@@ -745,7 +779,6 @@ public:
         // For (det, dx) in det_picked, update z[i] += h(i, det) * dx
         // and recalculate z
 #ifndef CDFCI_SOLVER_SERIAL
-        size_t p = omp_get_max_threads();
         size_t inner_tasks = h.nelec / 2; // so that double excitation inner task has similar workload to single excitation task
 
         std::shared_ptr<H> h_shared(&h, [](H*) {
@@ -756,10 +789,12 @@ public:
 {
         #pragma omp for schedule(dynamic)
 #endif
-        for (auto &keyval : det_picked)
+        for (size_t source = 0; source < det_picked.size(); ++source)
         {
+            auto &keyval = *(det_picked.begin() + source);
             key_type det = keyval.first;
             data_type dx = slice_first_half(keyval.second);
+            const data_type x_new = x_new_I.empty() ? data_type{} : x_new_I[source];
             data_type new_z = {};
             NumericalType parent_diagonal = 0;
             if constexpr (CACHE_HII) parent_diagonal = get_diagonal(h, det);
@@ -767,10 +802,10 @@ public:
 #ifndef CDFCI_SOLVER_SERIAL
             #pragma omp taskgroup
             {
-                generate_parallel_task(det, dx, h_shared, sub_xz, new_z, z_threshold, parent_diagonal);
+                generate_parallel_task(det, dx, x_new, h_shared, sub_xz, new_z, z_threshold, parent_diagonal);
 
                 for (size_t tid = 0; tid < inner_tasks; ++tid)
-                    generate_parallel_task(det, dx, h_shared, sub_xz, new_z, z_threshold,
+                    generate_parallel_task(det, dx, x_new, h_shared, sub_xz, new_z, z_threshold,
                 parent_diagonal, tid, inner_tasks);
             }
 #else
@@ -778,7 +813,7 @@ public:
                 if constexpr (CACHE_HII) return h.get_column(det, &parent_diagonal);
                 else return h.get_column(det);
             }();
-            new_z = update_z(column, dx, h, det, parent_diagonal, sub_xz, z_threshold);
+            new_z = update_z(column, dx, x_new, h, det, parent_diagonal, sub_xz, z_threshold);
 #endif
             assign_second_half(keyval.second, new_z);
         }
@@ -808,14 +843,14 @@ public:
     }
 
     template<typename H>
-    void generate_parallel_task(key_type &det, data_type dx,             // read-only, defined first-private
+    void generate_parallel_task(key_type &det, data_type dx, data_type x_new, // read-only, defined first-private
                                 std::shared_ptr<H> h_shared,                 // shared pointer
                                 wff_type &sub_xz, data_type &new_z,      // shared variable that is updated in critical area
                                 NumericalType z_threshold, NumericalType parent_diagonal,
                                 int tid = 0, int inner_tasks = 0)
     {
 #ifndef CDFCI_SOLVER_SERIAL
-        #pragma omp task firstprivate(det, dx, parent_diagonal) shared(sub_xz, new_z)
+        #pragma omp task firstprivate(det, dx, x_new, parent_diagonal) shared(sub_xz, new_z)
         {
             typename H::Column column_parallel;
             if (inner_tasks == 0) {
@@ -828,7 +863,7 @@ public:
 
             wff_type sub_xz_parallel;
             data_type new_z_parallel;
-            new_z_parallel = update_z(column_parallel, dx, *h_shared, det, parent_diagonal, sub_xz_parallel, z_threshold);
+            new_z_parallel = update_z(column_parallel, dx, x_new, *h_shared, det, parent_diagonal, sub_xz_parallel, z_threshold);
 
             // Reduce sub_xz_parallel to sub_xz
             #pragma omp critical

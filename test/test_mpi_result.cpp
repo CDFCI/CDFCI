@@ -1,6 +1,7 @@
 #include "../include/mpi_solver.h"
 #include <iostream>
 #include <cmath>
+#include <unordered_set>
 
 namespace {
 using Det = Determinant<1>;
@@ -11,6 +12,104 @@ using Table = ContainerCuckoo<Det, std::array<double, 2>,
 using Table = ContainerRobinhood<Det, std::array<double, 2>,
                                 DeterminantHash<1>, DeterminantEqual<1>>;
 #endif
+
+template <bool Cached>
+int check_zero_row_threshold()
+{
+    using W = WaveFunction<Table, 1, Cached>;
+    int failures = 0;
+    const auto check = [&](bool condition, const char *message) {
+        if (!condition) {
+            std::cerr << "rank " << cdfci_mpi::rank() << ": " << message << '\n';
+            ++failures;
+        }
+    };
+    struct Case { double x_new, dz, scale, threshold; bool admitted; };
+    for (int workers : {1, 2}) {
+        for (size_t coordinates : {1u, 4u}) {
+            for (const auto &test : {Case{1, 0.25, 1, 0.5, true},
+                                     Case{0.25, 1, 1, 0.5, false},
+                                     Case{0.5, 1, 1, 0.5, false},
+                                     Case{-0.75, -0.25, 1, 0.5, true},
+                                     Case{0.25, 0.25, 2, 0.5, false},
+                                     Case{0.25, 0.25, 3, 0.5, true},
+                                     Case{1, 0, 1, 0.5, true},
+                                     Case{0, 1, 1, 0.5, false},
+                                     Case{0, 0, 1, 0, false},
+                                     Case{1, 0, 1, 0, false},
+                                     Case{0, -1, 1, 0, true},
+                                     Case{0.25, 0.25, 1, 0, true}}) {
+                W wf(64);
+                std::array<Det, 4> targets;
+                for (size_t j = 0; j < targets.size(); ++j) targets[j].repr[0] = 1u << j;
+                wf.local_add_x(targets[0], 0);
+                wf.local_add_z(targets[1], 1);
+                wf.local_add_x(targets[2], 1);
+                std::vector<unsigned char> records;
+                for (size_t p = 0; p < coordinates; ++p)
+                    for (const auto &target : targets)
+                        cdfci_mpi::ColumnRecord<Det>::append(records, target, static_cast<int>(p), 1);
+                std::vector<double> dx(coordinates, test.dz / coordinates), exact_z;
+                std::vector<double> x_new(coordinates, test.x_new);
+                cdfci_mpi::HashUpdateBatch<W> batch;
+                std::unordered_set<Det, typename W::hasher, typename W::key_equal> candidates;
+                batch.prepare(records, dx, x_new, test.scale, test.threshold, wf, workers, exact_z);
+                batch.flush(wf, candidates);
+                check(wf.local_get_value_or_zero(targets[0])[1] == (test.admitted ? test.dz : 0),
+                      "wrong threshold decision for a stored zero row");
+                check(wf.local_get_value_or_zero(targets[3])[1] == (test.admitted ? test.dz : 0),
+                      "wrong threshold decision for a missing row");
+                check(wf.local_get_value_or_zero(targets[1])[1] == 1 + test.dz,
+                      "nonzero external row must receive subthreshold increments");
+                check(wf.local_get_value_or_zero(targets[2])[1] == test.dz,
+                      "nonzero coefficient row must receive subthreshold increments");
+                check(wf.size() == (test.admitted ? 4 : 3), "wrong stored row count");
+                check(wf.size_z() == (1 + test.dz != 0) + (test.dz != 0 ? (test.admitted ? 3 : 1) : 0),
+                      "wrong nonzero z count after threshold screening");
+                check(candidates.size() == (test.admitted ? 4 : 2), "wrong threshold candidate set");
+                for (double z : exact_z) check(z == 1, "threshold must not affect exact selected z");
+            }
+        }
+    }
+    struct MixedCase {
+        std::vector<double> x_new, dx;
+        double threshold, expected_dz;
+        bool admitted;
+    };
+    for (const auto &test : {MixedCase{{2, 0.25}, {0.25, 1}, 1, 0.25, true},
+                             MixedCase{{0.75, 0.75}, {1, 1}, 1, 0, false},
+                             MixedCase{{2, -2}, {1, -1}, 1, 0, true},
+                             MixedCase{{2, 2}, {0.25, 0.25}, 1, 0.5, true},
+                             MixedCase{{0, 0}, {1, -1}, 0, 0, true}}) {
+        for (int workers : {1, 2}) {
+            for (int initial : {0, 1, 2}) {
+                W wf(64);
+                Det target;
+                target.repr[0] = 1;
+                if (initial == 1) wf.local_add_x(target, 0);
+                if (initial == 2) wf.local_add_z(target, 1);
+                std::vector<unsigned char> records;
+                for (size_t p = 0; p < test.dx.size(); ++p)
+                    cdfci_mpi::ColumnRecord<Det>::append(records, target, static_cast<int>(p), 1);
+                cdfci_mpi::HashUpdateBatch<W> batch;
+                std::vector<double> exact_z;
+                std::unordered_set<Det, typename W::hasher, typename W::key_equal> candidates;
+                batch.prepare(records, test.dx, test.x_new, 1, test.threshold, wf, workers, exact_z);
+                batch.flush(wf, candidates);
+                const bool admitted = initial == 2 || test.admitted;
+                const double expected_z = initial == 2
+                    ? 1 + test.dx[0] + test.dx[1] : test.expected_dz;
+                check(wf.local_get_value_or_zero(target)[1] == expected_z,
+                      "MPI must filter each source before accumulating increments");
+                check(wf.size() == (initial != 0 || admitted ? 1 : 0), "wrong mixed-case row count");
+                check(wf.size_z() == (expected_z != 0 ? 1 : 0), "wrong mixed-case nonzero count");
+                check(candidates.size() == (admitted ? 1 : 0), "wrong mixed-case candidates");
+                for (double z : exact_z) check(z == 0, "wrong exact selected z for external target");
+            }
+        }
+    }
+    return failures;
+}
 
 template <bool Cached>
 int check_results(Hamiltonian<1> &ham)
@@ -75,7 +174,8 @@ int main(int argc, char **argv)
         Det::constuct_masks();
         Fcidump fci(argv[1]);
         HamiltonianMolecule<1> ham(fci);
-        local_failures = check_results<false>(ham) + check_results<true>(ham);
+        local_failures = check_zero_row_threshold<false>() + check_zero_row_threshold<true>()
+                       + check_results<false>(ham) + check_results<true>(ham);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         MPI_Abort(MPI_COMM_WORLD, 1);

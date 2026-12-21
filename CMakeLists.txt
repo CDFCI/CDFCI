@@ -6,7 +6,7 @@ endif()
 
 project(
     CDFCI
-    VERSION 1.2.0
+    VERSION 1.2.1
     DESCRIPTION "Coordinate Descent Full Configuration Interaction"
     LANGUAGES CXX
 )
@@ -175,7 +175,7 @@ if(CDFCI_BUILD_PYTHON)
 endif()
 
 if(BUILD_TESTING)
-    foreach(kind checkpoint energy_correction shifted_cache)
+    foreach(kind checkpoint energy_correction shifted_cache wavefunction_move)
         cdfci_add_executable(cdfci_${kind}_test test/test_${kind}.cpp)
         add_test(NAME cdfci.${kind} COMMAND cdfci_${kind}_test)
         set_tests_properties(cdfci.${kind} PROPERTIES
@@ -365,6 +365,22 @@ if(BUILD_TESTING)
             cdfci_add_mpi_regression_test(two_rank_hybrid cdfci_mpi 2 4 --threads 2
                 --expected-energy -75.715982300658 --tolerance 1e-5)
             set_tests_properties(cdfci.mpi.two_rank_hybrid PROPERTIES SKIP_RETURN_CODE 77)
+        endif()
+        cdfci_add_mpi_regression_test(single_rank_threshold cdfci_mpi_serial 1 1
+            --z-threshold 1e-3 --compare-zero-threshold
+            --serial-executable "$<TARGET_FILE:cdfci>" --compare-serial --tolerance 1e-10)
+        cdfci_add_mpi_regression_test(two_rank_scalar_threshold cdfci_mpi_serial 2 1
+            --z-threshold 1e-3 --compare-zero-threshold)
+        cdfci_add_mpi_regression_test(two_rank_block_threshold cdfci_mpi_serial 2 4
+            --z-threshold 1e-3 --compare-zero-threshold)
+        cdfci_add_mpi_regression_test(four_rank_block_threshold cdfci_mpi_serial 4 4
+            --z-threshold 1e-3 --compare-zero-threshold)
+        cdfci_add_mpi_regression_test(two_rank_threshold_correction cdfci_mpi_serial 2 4
+            --z-threshold 1e-3 --compare-zero-threshold --energy-correction)
+        if(CDFCI_HAVE_OPENMP)
+            cdfci_add_mpi_regression_test(two_rank_hybrid_threshold cdfci_mpi 2 4
+                --z-threshold 1e-3 --compare-zero-threshold --threads 2)
+            set_tests_properties(cdfci.mpi.two_rank_hybrid_threshold PROPERTIES SKIP_RETURN_CODE 77)
         endif()
         cdfci_add_mpi_regression_test(invalid_block_size cdfci_mpi_serial 2 0
             --expect-error "num_coordinates should be at least 1")

@@ -611,8 +611,11 @@ public:
                                       "MPI_Bcast delta_x_I");
                 });
 
+                std::vector<double> x_new_I;
+                if (z_threshold != 0.0) x_new_I.resize(selected.size());
                 for (size_t p = 0; p < selected.size(); ++p)
                 {
+                    if (z_threshold != 0.0) x_new_I[p] = x_I[p] + delta_x_I[p];
                     if (cdfci_mpi::owner(selected[p], mpi_size) == mpi_rank)
                     {
                         det_type det = selected[p];
@@ -664,13 +667,14 @@ public:
                 size_t pending_unique_count = 0;
                 timer.measure(MPITimerLabel::PendingUpdate, [&]() {
                     pending_unique_count = hash_batch.prepare(column_recv_buffer,
-                        delta_x_I, new_scale, local_wf, omp_threads, local_exact_z_I);
+                        delta_x_I, x_new_I, new_scale, z_threshold,
+                        local_wf, omp_threads, local_exact_z_I);
                 });
                 counters.add(MPICounterLabel::PendingUniqueDets,
                              static_cast<unsigned long long>(pending_unique_count));
 
                 timer.measure(MPITimerLabel::HashUpdate, [&]() {
-                    hash_batch.flush(local_wf, new_scale, z_threshold, next_candidate_set);
+                    hash_batch.flush(local_wf, next_candidate_set);
                 });
 
                 // This is the "Recalculate z" part of serial update_z():

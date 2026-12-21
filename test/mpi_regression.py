@@ -50,6 +50,9 @@ def main():
     parser.add_argument("--ranks", type=int, required=True)
     parser.add_argument("--coordinates", type=int, required=True)
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--z-threshold", type=float, default=0.0)
+    parser.add_argument("--compare-zero-threshold", action="store_true")
+    parser.add_argument("--zero-threshold-tolerance", type=float, default=1e-3)
     parser.add_argument("--iterations", type=int, default=2000)
     parser.add_argument("--report-interval", type=int)
     parser.add_argument("--expected-energy", type=float)
@@ -60,6 +63,12 @@ def main():
     parser.add_argument("--pt2-only", action="store_true")
     parser.add_argument("--min-nodes", type=int, default=1)
     args = parser.parse_args()
+    if not math.isfinite(args.z_threshold) or args.z_threshold < 0:
+        parser.error("--z-threshold must be finite and nonnegative")
+    if not math.isfinite(args.zero_threshold_tolerance) or args.zero_threshold_tolerance <= 0:
+        parser.error("--zero-threshold-tolerance must be finite and positive")
+    if args.compare_zero_threshold and args.z_threshold <= 0:
+        parser.error("--compare-zero-threshold requires --z-threshold > 0")
 
     config = json.loads(args.input.read_text())
     fcidump = (Path(__file__).resolve().parent / config["hamiltonian"]["molecule"]["fcidump_path"]).resolve()
@@ -72,10 +81,12 @@ def main():
             "num_iterations": args.iterations,
             "report_interval": args.iterations,
             "num_coordinates": args.coordinates,
-            "z_threshold": 0.0,
+            "z_threshold": args.z_threshold,
             "verbose": 1,
         },
     }
+    if args.z_threshold > 0:
+        config["solver"]["mpi_cdfci"]["stopping_dx_threshold"] = 0.0
     if args.report_interval is not None:
         config["solver"]["mpi_cdfci"]["report_interval"] = args.report_interval
         config["solver"]["mpi_cdfci"]["stopping_dx_threshold"] = 0.0
@@ -151,6 +162,20 @@ def main():
                 )
                 raise SystemExit(77)
             print(f"OpenMP threads on root rank: {actual_threads}")
+        if args.compare_zero_threshold:
+            reference = json.loads(json.dumps(config))
+            reference["solver"]["mpi_cdfci"]["z_threshold"] = 0.0
+            input_path.write_text(json.dumps(reference))
+            reference_energy = energy_from(run(command, env, timeout=90))
+            input_path.write_text(json.dumps(config))
+            difference = abs(mpi_energy - reference_energy)
+            if difference > args.zero_threshold_tolerance:
+                raise AssertionError(
+                    f"threshold energy difference {difference} exceeds "
+                    f"{args.zero_threshold_tolerance}: "
+                    f"{mpi_energy} versus {reference_energy}"
+                )
+            print(f"Threshold energy difference: {difference:.12g}")
         if args.energy_correction:
             def correction_from(result):
                 energy_from(result)
@@ -189,11 +214,14 @@ def main():
                 "cdfci": {
                     "num_iterations": args.iterations,
                     "report_interval": args.iterations,
-                    "z_threshold": 0.0,
+                    "num_coordinates": args.coordinates,
+                    "z_threshold": args.z_threshold,
                     "energy_correction": {"external": args.energy_correction, "internal": not args.pt2_only},
                     "verbose": 1,
                 },
             }
+            if args.z_threshold > 0:
+                config["solver"]["cdfci"]["stopping_dx_threshold"] = 0.0
             input_path.write_text(json.dumps(config))
             serial_result = run([args.serial_executable, str(input_path)], env, timeout=90)
             serial_energy = energy_from(serial_result)

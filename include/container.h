@@ -51,9 +51,6 @@ protected:
     hash_map data_;
 
 public:
-    /* Destructor */
-    virtual ~ContainerRobinhood() {}
-
     /* Iterators */
     const_iterator begin() const { return data_.begin(); }
     const_iterator end() const { return data_.end(); }
@@ -203,9 +200,6 @@ protected:
     mutable hash_map data_; // Const readers still acquire the table's synchronization lock.
 
 public:
-    /* Destructor */
-    virtual ~ContainerCuckoo() {}
-
     /* Iterators */
     // WARNING:
     //   Iterators may be invalid as long as one thread modifies the table.
