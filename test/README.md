@@ -44,6 +44,20 @@ ctest --test-dir build -R '^cdfci.integrals$' --output-on-failure
 ctest --test-dir build -R '^cdfci.integrals.openmp$' --output-on-failure
 ```
 
+### Coordinate snapshots
+
+`cdfci.coordinate_snapshots` and its OpenMP variant check multiword keys,
+ties, cancellation, compression, multi-state corrections, an empty block,
+and exception propagation with one and two selection threads. Five columns
+share one target across three batches in the two-thread test. The serial
+fixture requires only a one-argument `get_column`.
+The water test ranks freshly read table values independently to verify the
+cached snapshots and the selected block. The MPI metadata tests also verify
+rank-local snapshots before and after exact selected-row corrections, and
+merge disjoint owner sets with tied scores across ranks.
+`cdfci.compressed_restart` resumes the same OpenMP checkpoint in serial and
+OpenMP, with and without energy correction.
+
 ### Molecular Regression Tests
 
 The main entry point is `test/test_system.cpp`.

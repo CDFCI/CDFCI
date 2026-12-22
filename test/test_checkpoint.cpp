@@ -82,6 +82,16 @@ void check_load_and_converge(Ham &ham, const Original &original,
 }
 } // namespace
 
+TEST_CASE("removed checkpoint option accepts only the old default") {
+    using SolverType = CDFCISolver<Ham, Wf<2>>;
+    auto opt = options(false);
+    opt["recalculate_z_on_load"] = false;
+    SolverType solver(opt);
+    CHECK_FALSE(solver.opt.contains("recalculate_z_on_load"));
+    opt["recalculate_z_on_load"] = true;
+    CHECK_THROWS_AS(SolverType{opt}, std::invalid_argument);
+}
+
 TEST_CASE("existing wavefunction files interoperate with correction on and off") {
 #ifdef _OPENMP
     omp_set_num_threads(1);
@@ -168,7 +178,7 @@ void check_shifted_checkpoint()
     CHECK(original.get_variational_energy() + ham.get_shift() ==
           doctest::Approx(solver.get_result().energy).epsilon(1e-12));
 
-    auto resume = [&](auto &restored, bool recalculate, double initial_shift) {
+    auto resume = [&](auto &restored, double initial_shift) {
         using Restored = std::decay_t<decltype(restored)>;
         // A new process constructs an unshifted Hamiltonian from the input.
         HamiltonianMolecule<1> fresh_ham(fci);
@@ -178,18 +188,16 @@ void check_shifted_checkpoint()
         resume_opt["stopping_dx_threshold"] = 1e-10;
         resume_opt["load_configuration"] = true;
         resume_opt["load_configuration_location"] = checkpoint;
-        resume_opt["recalculate_z_on_load"] = recalculate;
         CDFCISolver<Ham, Restored> resumed_solver(resume_opt);
         REQUIRE(resumed_solver.solve(fresh_ham, restored) == 0);
         CHECK(resumed_solver.get_result().converged);
         CHECK(resumed_solver.get_result().energy == doctest::Approx(24.98735288100718).epsilon(1e-11));
     };
-    for (double initial_shift : {0.0, 7.0})
-    for (bool recalculate : {false, true}) {
+    for (double initial_shift : {0.0, 7.0}) {
         Wf<2> plain;
-        resume(plain, recalculate, initial_shift);
+        resume(plain, initial_shift);
         Wf<3> cached;
-        resume(cached, recalculate, initial_shift);
+        resume(cached, initial_shift);
     }
 }
 

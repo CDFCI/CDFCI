@@ -345,8 +345,7 @@ class HashUpdateBatch
     using count_delta_type = typename W::count_delta_type;
     struct Entry
     {
-        double x = 0.0;
-        double old_z = 0.0;
+        typename W::mapped_type value{};
         double dz = 0.0;
         bool keep = false;
     };
@@ -357,11 +356,15 @@ class HashUpdateBatch
         Map pending;
         std::vector<size_t> offsets;
         std::vector<double> exact_z;
-        std::vector<Det> kept;
         count_delta_type z_count_delta = 0;
     };
     std::vector<Shard> shards_;
     int worker_count_ = 1;
+
+    size_t owner(const Det &det) const
+    {
+        return robin_hood::hash_int(typename W::hasher{}(det)) % shards_.size();
+    }
 
 public:
     static constexpr size_t record_bytes = ColumnRecord<Det>::bytes;
@@ -401,13 +404,11 @@ private:
             shard.pending.clear();
             shard.offsets.clear();
             shard.exact_z.assign(dx.size(), 0.0);
-            shard.kept.clear();
         }
 
         // Hash each target to one shard so only one worker handles its updates.
         // Prefix sums give input blocks disjoint ranges in each shard; filling
         // those ranges in input order also fixes the floating-point sum order.
-        typename W::hasher hash;
         // Input blocks split the scan evenly; their count is independent of
         // the number of shards used for the later hash-table updates.
         const int block_count = workers;
@@ -431,7 +432,7 @@ private:
                 if (workers == 1)
                     continue;
                 Det det = unpack_determinant<Det>(src);
-                size_t shard = robin_hood::hash_int(hash(det)) % shards_.size();
+                size_t shard = owner(det);
                 ++block_counts[static_cast<size_t>(b) * shard_count + shard];
             }
         }
@@ -464,7 +465,7 @@ private:
             {
                 const auto *src = records.data() + i * record_bytes;
                 Det det = unpack_determinant<Det>(src);
-                size_t shard = robin_hood::hash_int(hash(det)) % shards_.size();
+                size_t shard = owner(det);
                 size_t pos = block_offsets[static_cast<size_t>(b) * shard_count + shard]
                            + local_counts[shard]++;
                 shards_[shard].offsets[pos] = i * record_bytes;
@@ -494,13 +495,11 @@ private:
                 if (insertion.second)
                 {
                     // Snapshot target x and z before applying the batch.
-                    auto value = wf.local_get_value_or_zero(det);
-                    entry.x = value[0];
-                    entry.old_z = value[1];
+                    entry.value = wf.local_get_value_or_zero(det);
                 }
                 const size_t source = static_cast<size_t>(p);
                 const double dz = hij * dx[source];
-                bool keep = entry.x != 0.0 || entry.old_z != 0.0;
+                bool keep = entry.value[0] != 0.0 || entry.value[1] != 0.0;
                 if constexpr (Compressed)
                     keep = keep || std::fabs(scale * (hij * x_new[source])) > threshold;
                 else
@@ -511,7 +510,7 @@ private:
                     entry.keep = true;
                 }
                 // Exact selected z uses every received matrix element.
-                shard.exact_z[source] += hij * entry.x;
+                shard.exact_z[source] += hij * entry.value[0];
             }
         }
         size_t unique = 0;
@@ -526,11 +525,9 @@ private:
     }
 
 public:
-    // Apply each target's accumulated dz, then return the number of targets
-    // written. Keep candidate-set insertion and the shared z count update until
-    // all shard writes have finished.
-    template <typename CandidateSet>
-    size_t flush(W &wf, CandidateSet &candidates)
+    // Pending already has a unique entry per destination. Keep its final
+    // snapshot for selection rather than building a second set of keys.
+    void flush(W &wf)
     {
         const int shard_count = static_cast<int>(shards_.size());
         // Serial containers may be used with OpenMP column generation too.
@@ -541,9 +538,9 @@ public:
         {
             auto &shard = shards_[static_cast<size_t>(s)];
             count_delta_type count_delta = 0;
-            for (const auto &item : shard.pending)
+            for (auto &item : shard.pending)
             {
-                const auto &entry = item.second;
+                auto &entry = item.second;
                 // Admission was decided per source during prepare().
                 if (entry.keep)
                 {
@@ -551,7 +548,7 @@ public:
                     // Each target belongs to one shard, so its table update
                     // has one writer. Collect the size change per shard.
                     count_delta += wf.local_add_z_and_get_size_delta(det, entry.dz);
-                    shard.kept.push_back(det);
+                    entry.value[1] += entry.dz;
                 }
             }
             shard.z_count_delta = count_delta;
@@ -561,15 +558,22 @@ public:
         for (const auto &shard : shards_)
             z_count_delta += shard.z_count_delta;
         wf.apply_z_count_delta(z_count_delta);
-        // Insert candidates after the parallel loop; the set has no lock.
-        size_t writes = 0;
+    }
+
+    // MPI always includes owned selected rows, even if no edge was admitted.
+    void set_exact(W &wf, Det det, double z)
+    {
+        auto &entry = shards_[owner(det)].pending[det];
+        entry.value = wf.local_set_z(det, z);
+        entry.keep = true;
+    }
+
+    void collect(typename W::wff_type &candidates) const
+    {
+        candidates.clear();
         for (const auto &shard : shards_)
-        {
-            writes += shard.kept.size();
-            for (const auto &det : shard.kept)
-                candidates.insert(det);
-        }
-        return writes;
+            for (const auto &[det, entry] : shard.pending)
+                if (entry.keep) candidates.push_back(det, entry.value);
     }
 };
 

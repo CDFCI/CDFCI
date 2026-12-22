@@ -1,7 +1,6 @@
 #include "../include/mpi_solver.h"
 #include <iostream>
 #include <cmath>
-#include <unordered_set>
 
 namespace {
 using Det = Determinant<1>;
@@ -52,9 +51,14 @@ int check_zero_row_threshold()
                 std::vector<double> dx(coordinates, test.dz / coordinates), exact_z;
                 std::vector<double> x_new(coordinates, test.x_new);
                 cdfci_mpi::HashUpdateBatch<W> batch;
-                std::unordered_set<Det, typename W::hasher, typename W::key_equal> candidates;
+                typename W::wff_type candidates;
                 batch.prepare(records, dx, x_new, test.scale, test.threshold, wf, workers, exact_z);
-                batch.flush(wf, candidates);
+                batch.flush(wf);
+                batch.collect(candidates);
+                for (const auto &[det, row] : candidates) {
+                    const auto value = wf.local_get_value_or_zero(det);
+                    check(row[0] == value[0] && row[1] == value[1], "stale MPI snapshot");
+                }
                 check(wf.local_get_value_or_zero(targets[0])[1] == (test.admitted ? test.dz : 0),
                       "wrong threshold decision for a stored zero row");
                 check(wf.local_get_value_or_zero(targets[3])[1] == (test.admitted ? test.dz : 0),
@@ -93,9 +97,14 @@ int check_zero_row_threshold()
                     cdfci_mpi::ColumnRecord<Det>::append(records, target, static_cast<int>(p), 1);
                 cdfci_mpi::HashUpdateBatch<W> batch;
                 std::vector<double> exact_z;
-                std::unordered_set<Det, typename W::hasher, typename W::key_equal> candidates;
+                typename W::wff_type candidates;
                 batch.prepare(records, test.dx, test.x_new, 1, test.threshold, wf, workers, exact_z);
-                batch.flush(wf, candidates);
+                batch.flush(wf);
+                batch.collect(candidates);
+                for (const auto &[det, row] : candidates) {
+                    const auto value = wf.local_get_value_or_zero(det);
+                    check(row[0] == value[0] && row[1] == value[1], "stale MPI snapshot");
+                }
                 const bool admitted = initial == 2 || test.admitted;
                 const double expected_z = initial == 2
                     ? 1 + test.dx[0] + test.dx[1] : test.expected_dz;
@@ -105,10 +114,47 @@ int check_zero_row_threshold()
                 check(wf.size_z() == (expected_z != 0 ? 1 : 0), "wrong mixed-case nonzero count");
                 check(candidates.size() == (admitted ? 1 : 0), "wrong mixed-case candidates");
                 for (double z : exact_z) check(z == 0, "wrong exact selected z for external target");
+
+                // Exact reinsertion replaces an existing snapshot, or adds the
+                // selected row if every received edge was screened out.
+                batch.set_exact(wf, target, 7.0);
+                batch.collect(candidates);
+                check(candidates.size() == 1 && candidates.begin()->second[1] == 7.0,
+                      "MPI selection must see exactly one corrected row");
+                check(wf.get_z(target) == 7.0, "wrong exact MPI table value");
             }
         }
     }
     return failures;
+}
+
+// Repeated edges collapse in pending; no local or global picker deduplicates.
+int check_owned_candidates()
+{
+    using W = WaveFunction<Table>;
+    W wf(64);
+    std::vector<unsigned char> records;
+    for (size_t id = 1; id <= 8; ++id) {
+        Det det({id});
+        if (cdfci_mpi::owner(det, cdfci_mpi::size()) != cdfci_mpi::rank()) continue;
+        for (int p = 0; p < 2; ++p)
+            cdfci_mpi::ColumnRecord<Det>::append(records, det, p, 1.);
+    }
+    cdfci_mpi::HashUpdateBatch<W> batch;
+    std::vector<double> exact;
+    batch.prepare(records, {1., 1.}, {}, 1., 0., wf, 2, exact);
+    batch.flush(wf);
+    W::wff_type rows;
+    batch.collect(rows);
+    std::vector<cdfci_mpi::Candidate<Det>> local;
+    for (const auto &item : CoordinatePickBlockGcdGrad<W>{}.select_top(wf, rows, 8, 2))
+        local.push_back({item.det, item.score, true});
+    const auto all = cdfci_mpi::allgather_candidates(local, 8);
+    const auto top = cdfci_mpi::select_global_top(all, 5);
+    if (all.size() != 8 || top.size() != 5) return 1;
+    for (size_t i = 0; i < top.size(); ++i)
+        if (top[i].repr[0] != 8 - i) return 1;
+    return 0;
 }
 
 template <bool Cached>
@@ -174,7 +220,8 @@ int main(int argc, char **argv)
         Det::constuct_masks();
         Fcidump fci(argv[1]);
         HamiltonianMolecule<1> ham(fci);
-        local_failures = check_zero_row_threshold<false>() + check_zero_row_threshold<true>()
+        local_failures = check_owned_candidates();
+        local_failures += check_zero_row_threshold<false>() + check_zero_row_threshold<true>()
                        + check_results<false>(ham) + check_results<true>(ham);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

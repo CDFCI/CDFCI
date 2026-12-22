@@ -141,6 +141,7 @@ Most example JSONs follow the structure below (keys may differ per solver):
 ### Solver block (`cdfci`, `xcdfci`, …)
 
 * `coordinate_pick`: coordinate selection rule (e.g., `gcd_grad`, `block_gcd_grad`).
+* `coordinate_pick_threads`: selection threads for CDFCI (default `1`; `0` uses the OpenMP maximum). This does not set the number of wavefunction update threads.
 * `coordinate_update`: update strategy (e.g., `ls` line‑search, only works with `gcd_grad`; `eig` block eigen solve).
 * `num_coordinates`: 1 for classic CDFCI; >1 for block/multi‑coordinate.
 * `num_iterations`, `report_interval`: loop control and logging frequency.
@@ -148,6 +149,17 @@ Most example JSONs follow the structure below (keys may differ per solver):
 * `ref_det_occ` (optional): the occupied spin-orbitals of the explicit reference determinant; if omitted, **HF** from FCIDUMP is used. reference determinant. The spin-orbitals number from 0.
 * `z_threshold` The coefficient compression cutoff epsilon. The larger it is, the smaller the wavefunction is, and the larger the error is. If it is 0, the algorithm will converge to the true ground state. Default `0`.
 * `z_threshold_search` If it is true, the package will try to find a `z_threshold` such that the wavefunction can be fitted into the `max_memory` GB memory. The package will increase `z_threshold` by 10 times and restart the calculation if the wavefunction gets too large. Warning: it is experimental and may not always work. Default `false`.
+
+With compression, a small contribution can be skipped if it arrives before
+a row becomes active. OpenMP now processes updates to the same determinant
+in source order. Compressed trajectories and floating-point ties can therefore
+differ from earlier releases.
+
+### Restarting from a checkpoint
+
+Loading restores the stored `x` and `z` without reconstructing compressed
+entries. Remove the obsolete `recalculate_z_on_load` option: the old default
+`false` is accepted and discarded, while `true` is rejected.
 
 ### Others
 

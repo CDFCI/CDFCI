@@ -286,11 +286,9 @@ flowchart LR
     style C fill:#dff2e9,stroke:#29966f,color:#193f32
 ```
 
-旧版 checkpoint 若在 automatic shifting 后生成，可能无法识别其能量原点。恢复这类文件时建议设置：
-
-```json
-"recalculate_z_on_load": true
-```
+加载时直接恢复文件中的 $c$ 和 $b$，保留压缩误差，不重新计算 $Hc$。启用能量修正时只补建 $H_{ii}$ 缓存。
+旧配置中的 `recalculate_z_on_load: false` 会被忽略并移除；若设为 `true` 则报错。
+旧版 checkpoint 若在自动平移后生成且能量原点不明，请勿直接续算；文件中没有足够的信息来自动纠正平移。
 
 恢复操作仅恢复波函数，不包含坐标候选和收敛历史。
 

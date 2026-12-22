@@ -23,6 +23,7 @@
 #include "determinant.h"
 #include "hamiltonian.h"
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <cstddef>
 #include <type_traits>
@@ -411,22 +412,6 @@ public:
     void apply_x_count_delta(count_delta_type delta) { apply_count_delta(size_[0], delta); }
     void apply_z_count_delta(count_delta_type delta) { apply_count_delta(size_[1], delta); }
 
-    // Coefficients used by the existing recalculate_z_on_load option.
-    wff_type variational_coefficient_fragment() const
-    {
-        static_assert(NSTATES == 1, "Coefficient extraction requires a single state");
-        wff_type coefficients(this->size_x());
-        loop([&](const auto &entry) {
-            if (entry.second[0] != 0) {
-                mapped_type value = empty_record();
-                value[0] = entry.second[0];
-                if constexpr (CACHE_HII) value[2] = entry.second[2];
-                coefficients.push_back(entry.first, value);
-            }
-        });
-        return coefficients;
-    }
-
     // Call after loading/initialization and any Hamiltonian energy shift.
     // Every stored row then has an ordinary double H_ii in its third slot.
     template <typename H>
@@ -574,14 +559,15 @@ public:
                static_cast<int>(!is_zero_on_second_half(old_value));
     }
 
-    void local_set_z(key_type &det, data_type new_z)
+    mapped_type local_set_z(key_type &det, data_type new_z)
     {
         mapped_type old_value = set_z_entry(det, new_z);
         bool old_has_z = !is_zero_on_second_half(old_value);
-        mapped_type new_value = {};
+        mapped_type new_value = old_value;
         assign_second_half(new_value, new_z);
         bool new_has_z = !is_zero_on_second_half(new_value);
         apply_z_count_delta(static_cast<int>(new_has_z) - static_cast<int>(old_has_z));
+        return new_value;
     }
 
     void set_global_scalars(data_matrix_type xx,
@@ -594,7 +580,7 @@ public:
         this->compute_variational_energy();
     }
 
-    /* Update x or z */
+    /* Update x and related scalars. */
     data_type update_x(key_type &det, data_type dx)
     {
         const auto vec_xz = add_x_entry(det, dx);
@@ -695,6 +681,7 @@ private:
                 if constexpr (CACHE_HII) {
                     if (!update_fn(data_, det, update_functor)) {
                         val_new[2] = ham.get_connected_diagonal(parent, det, parent_diagonal);
+                        vec_xz[2] = val_new[2]; // Keep the candidate snapshot complete on insertion.
                         upsert(data_, det, update_functor, val_new);
                     }
                 } else {
@@ -748,135 +735,149 @@ private:
     }
 
 public:
+    // Emit one final snapshot per touched determinant.
+    // return the original visit count (including repeats)
     template<typename H>
-    void update_coordinate(wff_type &det_picked, H &h,
-                           wff_type &sub_xz,
-                           NumericalType z_threshold = 0.0)
+    size_t update_coordinate(wff_type &selected, H &h, wff_type &candidates,
+                             NumericalType threshold = 0.0)
     {
-        // Initialize sub_xz
-        sub_xz.clear();
+        candidates.clear();
+        const size_t k = selected.size();
+        if (!k) return 0;
 
-        // Reuse update_x's existing lookup to snapshot the new source coefficients.
-        std::vector<data_type> x_new_I;
-        if (z_threshold != 0.0) x_new_I.reserve(det_picked.size());
-        // For (det, dx) in det_picked, update x[det] += dx
-        for (const auto &keyval : det_picked)
-        {
-            key_type det = keyval.first;
-            data_type dx = slice_first_half(keyval.second);
-
-            const auto new_x = update_x(det, dx);
-            if (z_threshold != 0.0) x_new_I.push_back(new_x);
+        // Update all x.
+        const auto src = selected.begin();
+        std::vector<data_type> x_new(k);
+        std::vector<NumericalType> diagonal(k);
+        for (size_t j = 0; j < k; ++j) {
+            auto &[det, value] = src[j];
+            x_new[j] = update_x(det, slice_first_half(value));
             if constexpr (CACHE_HII) {
-                if (!std::isnan(keyval.second[2]))
-                    update_fn(data_, det, [&](auto &value) {
-                        if (std::isnan(value[2])) value[2] = keyval.second[2];
+                if (!std::isnan(value[2]))
+                    update_fn(data_, det, [&](auto &row) {
+                        if (std::isnan(row[2])) row[2] = value[2];
                         return false;
                     });
+                diagonal[j] = get_diagonal(h, det);
             }
         }
 
-        // For (det, dx) in det_picked, update z[i] += h(i, det) * dx
-        // and recalculate z
+        // Assign updates to workers based on target determinant
+        size_t workers = 1;
 #ifndef CDFCI_SOLVER_SERIAL
-        size_t inner_tasks = h.nelec / 2; // so that double excitation inner task has similar workload to single excitation task
-
-        std::shared_ptr<H> h_shared(&h, [](H*) {
-            // Empty destructor to prevent std::shared_ptr from calling delete
-        });
-
-#pragma omp parallel
-{
-        #pragma omp for schedule(dynamic)
+        workers = omp_get_max_threads();
 #endif
-        for (size_t source = 0; source < det_picked.size(); ++source)
-        {
-            auto &keyval = *(det_picked.begin() + source);
-            key_type det = keyval.first;
-            data_type dx = slice_first_half(keyval.second);
-            const data_type x_new = x_new_I.empty() ? data_type{} : x_new_I[source];
-            data_type new_z = {};
-            NumericalType parent_diagonal = 0;
-            if constexpr (CACHE_HII) parent_diagonal = get_diagonal(h, det);
+        const auto owner = [workers](const key_type &det) { return hasher{}(det) % workers; };
 
+        using Column = typename H::Column;
+        std::vector<wff_type> visits(workers); // update log for each destination group s
+        // exact[s][j] = contribution from group s to the exact z of source j.
+        std::vector<std::vector<data_type>> exact(workers, std::vector<data_type>(k));
+        // routes[t][s] = Hamiltonian entries from task t to destination group s.
+        std::vector<std::vector<Column>> routes(workers, std::vector<Column>(workers));
+        const size_t lanes = std::max<size_t>(1, workers / k); // tasks per column
+
+        for (size_t first = 0; first < k; first += workers) {
+            const size_t tasks = std::min(workers, k - first) * lanes;
+            parallel_for(tasks, [&](size_t task) {
+                const size_t j = first + task / lanes;
+                auto det = src[j].first;
+                auto &route = routes[task];
+                for (auto &column : route) column.clear();
+                auto send = [&](Column column) {
+                    if (workers == 1) {
+                        route[0] = std::move(column);
+                    } else {
+                        for (const auto &edge : column)
+                            route[owner(edge.first)].push_back(edge);
+                    }
+                };
 #ifndef CDFCI_SOLVER_SERIAL
-            #pragma omp taskgroup
-            {
-                generate_parallel_task(det, dx, x_new, h_shared, sub_xz, new_z, z_threshold, parent_diagonal);
+                if (lanes > 1) {
+                    const auto *diag = CACHE_HII ? &diagonal[j] : nullptr;
+                    const int lane = task % lanes;
+                    if (lane == 0) send(h.get_column_serial_part(det, diag));
+                    send(h.get_column_parallel_part(det, lane, lanes));
+                    return;
+                }
+#endif
+                if constexpr (CACHE_HII) send(h.get_column(det, &diagonal[j]));
+                else send(h.get_column(det));
+            });
 
-                for (size_t tid = 0; tid < inner_tasks; ++tid)
-                    generate_parallel_task(det, dx, x_new, h_shared, sub_xz, new_z, z_threshold,
-                parent_diagonal, tid, inner_tasks);
+            // Update z for each destination group in source order.
+            parallel_for(workers, [&](size_t s) {
+                for (size_t task = 0; task < tasks; ++task) {
+                    const size_t j = first + task / lanes;
+                    add_assign(exact[s][j], update_z(routes[task][s],
+                        slice_first_half(src[j].second), x_new[j], h, src[j].first,
+                        diagonal[j], visits[s], threshold));
+                }
+            });
+        }
+
+        count_delta_type delta = 0;
+        size_t count = 0;
+        for (const auto &part : visits) {
+            count += part.size();
+            delta += part.z_count_delta();
+            candidates.update_xz(part.get_xz());
+        }
+        candidates.add_z_count_delta(delta);
+        this->apply_z_count_delta(delta);
+        this->update_xz(candidates.get_xz());
+
+        for (size_t j = 0; j < k; ++j) {
+            auto &[det, value] = src[j];
+            data_type z{};
+            for (const auto &part : exact) add_assign(z, part[j]);
+            reinsert_new_z(det, z);
+            assign_second_half(value, z);
+            // Correct the last visit only.
+            auto &part = visits[owner(det)];
+            for (auto it = part.end(); it != part.begin();) {
+                if (key_equal{}((--it)->first, det)) {
+                    assign_second_half(it->second, z);
+                    break;
+                }
             }
-#else
-            auto column = [&]() {
-                if constexpr (CACHE_HII) return h.get_column(det, &parent_diagonal);
-                else return h.get_column(det);
-            }();
-            new_z = update_z(column, dx, x_new, h, det, parent_diagonal, sub_xz, z_threshold);
-#endif
-            assign_second_half(keyval.second, new_z);
         }
 
-#ifndef CDFCI_SOLVER_SERIAL
-}
-#endif
-
-        // The table already includes all worker writes. Commit their signed
-        // count change before exact reinsertion can remove a newly nonzero z.
-        this->apply_z_count_delta(sub_xz.z_count_delta());
-
-        // For (det, new_z) in det_picked, reinsert new_z and update xz
-        // We always ensure xz = x'*z, z could be compressed
-        for (const auto &keyval : det_picked)
-        {
-            key_type det = keyval.first;
-            data_type new_z = slice_second_half(keyval.second);
-
-            reinsert_new_z(det, new_z);
+        // Groups are disjoint. In reverse order the first occurrence is final.
+        if (candidates.capacity() < count) candidates.reserve_capacity(count);
+        robin_hood::unordered_flat_set<key_type, hasher, key_equal> seen;
+        for (const auto &part : visits) {
+            seen.clear();
+            seen.reserve(part.size());
+            for (auto it = part.end(); it != part.begin();) {
+                --it;
+                if (seen.insert(it->first).second) candidates.push_back(*it);
+            }
         }
-
-        // Reduce sub_xz to *this
-        this->update_xz(sub_xz.get_xz());
-
-        return;
+        return count;
     }
 
-    template<typename H>
-    void generate_parallel_task(key_type &det, data_type dx, data_type x_new, // read-only, defined first-private
-                                std::shared_ptr<H> h_shared,                 // shared pointer
-                                wff_type &sub_xz, data_type &new_z,      // shared variable that is updated in critical area
-                                NumericalType z_threshold, NumericalType parent_diagonal,
-                                int tid = 0, int inner_tasks = 0)
+private:
+    template<typename F>
+    static void parallel_for(size_t n, F work)
     {
+        std::exception_ptr error;
 #ifndef CDFCI_SOLVER_SERIAL
-        #pragma omp task firstprivate(det, dx, x_new, parent_diagonal) shared(sub_xz, new_z)
-        {
-            typename H::Column column_parallel;
-            if (inner_tasks == 0) {
-                if constexpr (CACHE_HII)
-                    column_parallel = h_shared->get_column_serial_part(det, &parent_diagonal);
-                else
-                    column_parallel = h_shared->get_column_serial_part(det);
-            } else
-                column_parallel = h_shared->get_column_parallel_part(det, tid, inner_tasks);
-
-            wff_type sub_xz_parallel;
-            data_type new_z_parallel;
-            new_z_parallel = update_z(column_parallel, dx, x_new, *h_shared, det, parent_diagonal, sub_xz_parallel, z_threshold);
-
-            // Reduce sub_xz_parallel to sub_xz
-            #pragma omp critical
-            {
-                sub_xz.update_xz(sub_xz_parallel.get_xz());
-                sub_xz.add_z_count_delta(sub_xz_parallel.z_count_delta());
-                sub_xz.append(sub_xz_parallel);
-                add_assign(new_z, new_z_parallel);
+#pragma omp parallel for schedule(static) if(n > 1)
+#endif
+        for (size_t i = 0; i < n; ++i) {
+            try { work(i); }
+            catch (...) {
+#ifndef CDFCI_SOLVER_SERIAL
+#pragma omp critical(cdfci_update_error)
+#endif
+                if (!error) error = std::current_exception();
             }
         }
-#endif
+        if (error) std::rethrow_exception(error);
     }
 
+public:
     // Check overflow
     // The purpose is to prevent the container to expand automatically, since
     // I do not find a way to disable automatic expansion.

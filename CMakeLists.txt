@@ -6,7 +6,7 @@ endif()
 
 project(
     CDFCI
-    VERSION 1.2.1
+    VERSION 1.2.2
     DESCRIPTION "Coordinate Descent Full Configuration Interaction"
     LANGUAGES CXX
 )
@@ -175,7 +175,7 @@ if(CDFCI_BUILD_PYTHON)
 endif()
 
 if(BUILD_TESTING)
-    foreach(kind checkpoint energy_correction shifted_cache wavefunction_move)
+    foreach(kind checkpoint energy_correction shifted_cache wavefunction_move coordinate_snapshots)
         cdfci_add_executable(cdfci_${kind}_test test/test_${kind}.cpp)
         add_test(NAME cdfci.${kind} COMMAND cdfci_${kind}_test)
         set_tests_properties(cdfci.${kind} PROPERTIES
@@ -198,6 +198,15 @@ if(BUILD_TESTING)
                     "${CMAKE_CURRENT_SOURCE_DIR}/data/h2o_sto3g_psi4.FCIDUMP")
             set_tests_properties(cdfci.python_correction PROPERTIES
                 ENVIRONMENT "OMP_NUM_THREADS=1;OMP_DYNAMIC=false" TIMEOUT 60)
+        endif()
+        if(TARGET cdfci_omp)
+            add_test(NAME cdfci.compressed_restart
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/test/test_compressed_restart.py"
+                    "$<TARGET_FILE:cdfci>" "$<TARGET_FILE:cdfci_omp>"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/data/h2o_sto3g_psi4.FCIDUMP")
+            set_tests_properties(cdfci.compressed_restart PROPERTIES
+                ENVIRONMENT "OMP_NUM_THREADS=2;OMP_DYNAMIC=false" PROCESSORS 2 TIMEOUT 60)
         endif()
         foreach(frontend_target cdfci cdfci_omp)
             if(TARGET ${frontend_target})

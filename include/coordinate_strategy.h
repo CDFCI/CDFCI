@@ -23,9 +23,7 @@
 #include <memory>
 #include <cmath>
 #include <limits>
-#include <optional>
-#include <queue>
-#include <unordered_set>
+#include <exception>
 #include <string>
 #include <stdexcept>
 #include <cassert>
@@ -50,8 +48,11 @@ public:
     static std::unique_ptr<CoordinatePick<W>>
     init(const std::string strategy);
 
+    // Precondition: one row per candidate, containing its final x and z
+    // after selected-row corrections. Selection neither deduplicates rows
+    // nor refreshes their values from the wavefunction.
     virtual wff_type
-    operator()(const W &vec_xz, wff_type &det_list,
+    operator()(const W &vec_xz, const wff_type &det_list,
                size_t num_coordinates = 1, int threads = 1) const = 0;
 
     // Prepare the global gradient coefficient once, then score each candidate.
@@ -59,22 +60,6 @@ public:
     virtual typename W::data_matrix_type gradient_weight(const W &vec_xz) const = 0;
     virtual NumericalType score(const typename W::mapped_type &value,
                                 const typename W::data_matrix_type &weight) const = 0;
-
-    // Both serial and MPI selection use these stages: deduplicate keys, read
-    // current values, select a top block per thread, then merge the blocks.
-    // A null value means that the caller does not own that key.
-    static std::vector<key_type> deduplicate_keys(const std::vector<key_type> &keys)
-    {
-        std::unordered_set<key_type, typename W::hasher,
-                           typename W::key_equal> seen;
-        seen.reserve(keys.size());
-        std::vector<key_type> unique;
-        unique.reserve(keys.size());
-        for (const auto &key : keys)
-            if (seen.insert(key).second)
-                unique.push_back(key);
-        return unique;
-    }
 
     static bool key_less(const key_type &lhs, const key_type &rhs)
     {
@@ -86,121 +71,66 @@ public:
         return false;
     }
 
-    template <typename ValueAt>
-    std::optional<ScoredCandidate> read_current_candidate(
-        const key_type &key, const typename W::data_matrix_type &weight,
-        ValueAt value_at) const
-    {
-        std::optional<mapped_type> value = value_at(key);
-        if (!value)
-            return std::nullopt;
-        return ScoredCandidate{key, *value, score(*value, weight)};
-    }
-
-    template <typename ValueAt, typename Better>
-    std::vector<ScoredCandidate> select_chunk_top(
-        const std::vector<key_type> &keys, size_t begin, size_t end,
-        size_t count, const typename W::data_matrix_type &weight,
-        ValueAt value_at, Better better) const
-    {
-        using Heap = std::priority_queue<ScoredCandidate,
-                                         std::vector<ScoredCandidate>, Better>;
-        Heap heap(better);
-        for (size_t i = begin; i < end; ++i)
-        {
-            auto candidate = read_current_candidate(keys[i], weight, value_at);
-            if (!candidate)
-                continue;
-            if (heap.size() < count)
-                heap.push(std::move(*candidate));
-            else if (better(*candidate, heap.top()))
-            {
-                heap.pop();
-                heap.push(std::move(*candidate));
-            }
-        }
-        std::vector<ScoredCandidate> result;
-        result.reserve(heap.size());
-        while (!heap.empty())
-        {
-            result.push_back(heap.top());
-            heap.pop();
-        }
-        return result;
-    }
-
-    template <typename Better>
-    static std::vector<ScoredCandidate> merge_top(
-        std::vector<std::vector<ScoredCandidate>> &parts,
-        size_t count, Better better)
-    {
-        std::vector<ScoredCandidate> result;
-        for (auto &part : parts)
-            result.insert(result.end(), part.begin(), part.end());
-        if (result.size() > count)
-        {
-            std::nth_element(result.begin(), result.begin() + count,
-                             result.end(), better);
-            result.resize(count);
-        }
-        std::sort(result.begin(), result.end(), better);
-        return result;
-    }
-
-    template <typename ValueAt, typename KeyLess>
+    // The update hands us one final snapshot per candidate. Each worker
+    // keeps only its best block. No lookup in the wavefunction is needed.
     std::vector<ScoredCandidate> select_top(
-        const W &vec_xz, const std::vector<key_type> &keys, size_t count,
-        ValueAt value_at, KeyLess key_less, int threads = 1) const
+        const W &wf, const wff_type &rows, size_t k, int threads) const
     {
-        if (count == 0 || keys.empty())
-            return {};
-
-        const auto unique = deduplicate_keys(keys);
-        const auto weight = gradient_weight(vec_xz);
-        auto better = [&](const ScoredCandidate &lhs, const ScoredCandidate &rhs) {
-            if (lhs.score != rhs.score)
-                return lhs.score > rhs.score;
-            return key_less(rhs.det, lhs.det);
+        if (k == 0 || rows.size() == 0) return {};
+        const auto weight = gradient_weight(wf);
+        const auto better = [](const ScoredCandidate &a, const ScoredCandidate &b) {
+            return a.score != b.score ? a.score > b.score : key_less(b.det, a.det);
         };
-        std::vector<std::vector<ScoredCandidate>> parts;
+        int workers = 1;
 #ifdef _OPENMP
-        if (threads > 1)
-        {
-            parts.resize(static_cast<size_t>(threads));
-            const long long n = static_cast<long long>(unique.size());
-#pragma omp parallel num_threads(threads)
-            {
-                const int tid = omp_get_thread_num();
-                const int workers = omp_get_num_threads();
-                const size_t begin = static_cast<size_t>(n * tid / workers);
-                const size_t end = static_cast<size_t>(n * (tid + 1) / workers);
-                parts[static_cast<size_t>(tid)] = select_chunk_top(
-                    unique, begin, end, count, weight, value_at, better);
+        workers = static_cast<int>(std::min<size_t>(std::max(1, threads), rows.size()));
+#endif
+        std::vector<std::vector<ScoredCandidate>> parts(workers);
+        std::exception_ptr error;
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(workers) schedule(static) if(workers > 1)
+#endif
+        for (int w = 0; w < workers; ++w) {
+            try {
+                auto &top = parts[w];
+                const size_t begin = rows.size() * w / workers;
+                const size_t end = rows.size() * (w + 1) / workers;
+                top.reserve(std::min(k, end - begin));
+                for (size_t i = begin; i < end; ++i) {
+                    const auto &[det, value] = rows.begin()[i];
+                    ScoredCandidate candidate{det, value, score(value, weight)};
+                    if (top.size() == k) {
+                        if (!better(candidate, top.front())) continue;
+                        std::pop_heap(top.begin(), top.end(), better);
+                        top.pop_back();
+                    }
+                    top.push_back(candidate);
+                    std::push_heap(top.begin(), top.end(), better);
+                }
+            } catch (...) {
+#ifdef _OPENMP
+#pragma omp critical(cdfci_pick_error)
+#endif
+                if (!error) error = std::current_exception();
             }
         }
-        else
-#endif
-        {
-            parts.push_back(select_chunk_top(
-                unique, 0, unique.size(), count, weight, value_at, better));
-        }
-        return merge_top(parts, count, better);
+        if (error) std::rethrow_exception(error);
+
+        // Merge outside OpenMP so allocation failures propagate normally.
+        auto result = std::move(parts.front());
+        for (int w = 1; w < workers; ++w)
+            result.insert(result.end(), parts[w].begin(), parts[w].end());
+        std::partial_sort(result.begin(), result.begin() + std::min(k, result.size()),
+                          result.end(), better);
+        if (result.size() > k) result.resize(k);
+        return result;
     }
 
-    wff_type select_fragment(const W &vec_xz, const wff_type &det_list,
-                             size_t count, int threads) const
+    wff_type select_fragment(const W &wf, const wff_type &rows,
+                             size_t k, int threads) const
     {
-        std::vector<key_type> keys;
-        keys.reserve(det_list.size());
-        for (const auto &det : det_list)
-            keys.push_back(det.first);
-        auto value_at = [&](const key_type &det) -> std::optional<mapped_type> {
-            return vec_xz.local_get_value_or_zero(det);
-        };
-        auto selected = select_top(
-            vec_xz, keys, count, value_at, key_less, threads);
         wff_type result;
-        for (const auto &candidate : selected)
+        for (const auto &candidate : select_top(wf, rows, k, threads))
             result.push_back(candidate.det, candidate.value);
         return result;
     }
@@ -247,7 +177,7 @@ public:
 
     /** Select the largest current gradient. */
     wff_type
-    operator()(const W &vec_xz, wff_type &det_list,
+    operator()(const W &vec_xz, const wff_type &det_list,
                size_t num_coordinates = 1, int threads = 1) const override
     {
         return this->select_fragment(vec_xz, det_list, 1, threads);
@@ -280,7 +210,7 @@ public:
 
     /** Select the top block from current, unique coordinates. */
     wff_type
-    operator()(const W &vec_xz, wff_type &det_list,
+    operator()(const W &vec_xz, const wff_type &det_list,
                size_t num_coordinates = 1, int threads = 1) const override
     {
         return this->select_fragment(vec_xz, det_list, num_coordinates, threads);

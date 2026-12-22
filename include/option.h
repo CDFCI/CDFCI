@@ -52,6 +52,18 @@ void option_merge_patch(Option &option, Option &&default_option)
 namespace optutil
 {
 
+    // Old inputs may explicitly specify the previous default. Never silently
+    // reinterpret a request to reconstruct a compressed checkpoint.
+    inline void normalize_checkpoint_options(Option &solver)
+    {
+        auto it = solver.find("recalculate_z_on_load");
+        if (it == solver.end()) return;
+        if (*it != false)
+            throw std::invalid_argument(
+                "recalculate_z_on_load has been removed; omit it to restore the stored x and z.");
+        solver.erase(it);
+    }
+
     inline bool energy_correction_enabled(const Option &opt)
     {
         const auto &solver = opt.at("solver");

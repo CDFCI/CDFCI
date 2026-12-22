@@ -189,6 +189,7 @@ public:
     void update_option()
     {
         std::string solver = opt["solver"]["type"];
+        optutil::normalize_checkpoint_options(opt["solver"][solver]);
         opt["solver"][solver]["max_load_factor"] = max_load_factor;
         opt["solver"][solver]["max_wavefunction_size"] = max_wavefunction_size;
         return;

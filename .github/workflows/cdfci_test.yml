@@ -16,6 +16,8 @@ env:
   CCACHE_BASEDIR: ${{ github.workspace }}
   CCACHE_COMPILERCHECK: content
   CCACHE_MAXSIZE: 1G
+  OMP_NUM_THREADS: "2"
+  OMP_DYNAMIC: "false"
 
 jobs:
   linux-build:
@@ -189,7 +191,7 @@ jobs:
 
   release-artifacts:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux-build, regression-test]
+    needs: [linux-build, regression-test, examples, mpi-regression-test, macos-arm64-test]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

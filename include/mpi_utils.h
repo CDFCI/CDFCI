@@ -7,6 +7,7 @@
 
 #include "determinant.h"
 #include <algorithm>
+#include <cassert>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
@@ -416,8 +417,10 @@ allgather_candidates(const std::vector<Candidate<Det>> &local_top,
                             + static_cast<size_t>(r) * send_bytes
                             + i * record_bytes;
             auto candidate = unpack_candidate<Det>(ptr);
-            if (candidate.valid)
+            if (candidate.valid) {
+                assert(owner(candidate.det, nranks) == r);
                 result.push_back(candidate);
+            }
         }
     }
     return result;
@@ -434,25 +437,12 @@ select_global_top(std::vector<Candidate<Det>> candidates, size_t block_size)
                   return determinant_less(rhs.det, lhs.det);
               });
 
+    // Each rank supplies unique rows from its own disjoint owner set.
+    const size_t count = std::min(block_size, candidates.size());
     std::vector<Det> selected;
-    selected.reserve(block_size);
-    for (const auto &candidate : candidates)
-    {
-        bool seen = false;
-        for (const auto &det : selected)
-        {
-            if (!determinant_less(det, candidate.det)
-                && !determinant_less(candidate.det, det))
-            {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen)
-            selected.push_back(candidate.det);
-        if (selected.size() == block_size)
-            break;
-    }
+    selected.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+        selected.push_back(candidates[i].det);
     return selected;
 }
 

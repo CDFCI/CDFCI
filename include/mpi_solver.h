@@ -8,7 +8,6 @@
 #include "config.h"
 #include "coordinate_strategy.h"
 #include "hamiltonian.h"
-#include "lib/robin_hood/robin_hood.h"
 #include "mpi_utils.h"
 #include "mpi_hash_batch.h"
 #include "option.h"
@@ -21,7 +20,6 @@
 #include <cmath>
 #include <iomanip>
 #include <numeric>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -261,7 +259,6 @@ public:
     using det_type = typename W::key_type;
     using mapped_type = typename W::mapped_type;
     using data_type = typename W::data_type;
-    using hasher = typename W::hasher;
     using key_equal = typename W::key_equal;
 
     Option opt = {{"num_iterations", 10},
@@ -279,7 +276,6 @@ public:
                   {"stopping_dx_damping_factor", 0.0},
                   {"load_configuration", false},
                   {"load_configuration_location", "./wavefunction.in"},
-                  {"recalculate_z_on_load", false},
                   {"save_configuration", false},
                   {"save_configuration_location", "./wavefunction.out"},
                   {"energy_correction", {{"external", false},
@@ -340,6 +336,7 @@ public:
             throw std::invalid_argument(
                 "mpi_cdfci.hash_updates has been removed; remove it from the input.");
         opt.merge_patch(option);
+        optutil::normalize_checkpoint_options(opt);
         init();
         validate_option();
     }
@@ -458,9 +455,9 @@ public:
             energy_correction_hf_diagonal = key_equal{}(energy_correction_hf, hf)
                 ? reference_diagonal : h.get_diagonal(energy_correction_hf);
         }
-        std::vector<det_type> local_candidates;
+        typename W::wff_type local_candidates;
         if (cdfci_mpi::owner(hf, mpi_size) == mpi_rank)
-            local_candidates.push_back(hf);
+            local_candidates.push_back(hf, local_wf.local_get_value_or_zero(hf));
 
         if (verbose > 0 && cdfci_mpi::is_io_root(comm, root))
         {
@@ -521,10 +518,6 @@ public:
         MPICounters counters;
         auto time_start = std::chrono::high_resolution_clock::now();
 
-        using CandidateSet =
-            robin_hood::unordered_flat_set<det_type, hasher, key_equal>;
-        // Targets to reconsider when choosing coordinates in the next iteration.
-        CandidateSet next_candidate_set;
         std::vector<double> local_exact_z_I;
         std::vector<std::vector<unsigned char>> column_send_buffers;
         std::vector<unsigned char> column_recv_buffer;
@@ -623,7 +616,6 @@ public:
                     }
                 }
 
-                next_candidate_set.clear();
                 local_exact_z_I.assign(selected.size(), 0.0);
 
                 // Send H[j,p] to j's owner for z[j] += H[j,p] * dx[p].
@@ -674,7 +666,7 @@ public:
                              static_cast<unsigned long long>(pending_unique_count));
 
                 timer.measure(MPITimerLabel::HashUpdate, [&]() {
-                    hash_batch.flush(local_wf, next_candidate_set);
+                    hash_batch.flush(local_wf);
                 });
 
                 // This is the "Recalculate z" part of serial update_z():
@@ -688,11 +680,7 @@ public:
                     for (size_t p = 0; p < selected.size(); ++p)
                     {
                         if (cdfci_mpi::owner(selected[p], mpi_size) == mpi_rank)
-                        {
-                            det_type det = selected[p];
-                            local_wf.local_set_z(det, exact_z_I[p]);
-                            next_candidate_set.insert(det);
-                        }
+                            hash_batch.set_exact(local_wf, selected[p], exact_z_I[p]);
                     }
                 });
 
@@ -716,10 +704,7 @@ public:
                 });
 
                 timer.measure(MPITimerLabel::Candidate, [&]() {
-                    local_candidates.clear();
-                    local_candidates.reserve(next_candidate_set.size());
-                    for (const auto &det : next_candidate_set)
-                        local_candidates.push_back(det);
+                    hash_batch.collect(local_candidates);
                 });
                 counters.add(MPICounterLabel::LocalCandidateDets,
                              static_cast<unsigned long long>(local_candidates.size()));
@@ -889,19 +874,13 @@ private:
     // local values and converts its top block for the cross-rank allgather.
     std::vector<cdfci_mpi::Candidate<det_type>>
     select_local_top(const W &local_wf,
-                     const std::vector<det_type> &local_candidates,
+                     const typename W::wff_type &local_candidates,
                      const CoordinatePick<W> &coordinate_pick) const
     {
         const int threads = coord_pick_threads == 0
                           ? omp_threads : std::min(coord_pick_threads, omp_threads);
-        auto value_at = [&](const det_type &det) -> std::optional<mapped_type> {
-            if (cdfci_mpi::owner(det, mpi_size) != mpi_rank)
-                return std::nullopt;
-            return local_wf.local_get_value_or_zero(det);
-        };
         auto selected = coordinate_pick.select_top(
-            local_wf, local_candidates, num_coordinates, value_at,
-            CoordinatePick<W>::key_less, threads);
+            local_wf, local_candidates, num_coordinates, threads);
         std::vector<cdfci_mpi::Candidate<det_type>> result;
         result.reserve(selected.size());
         for (const auto &item : selected)

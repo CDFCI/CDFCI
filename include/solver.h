@@ -19,6 +19,7 @@
 
 #include "coordinate_strategy.h"
 #include "hamiltonian.h"
+#include "option.h"
 #include "solver_common.h"
 #include "wavefunction.h"
 #include "perturbation.h"
@@ -79,7 +80,6 @@ public:
                   {"stopping_dx_damping_factor", 0.0},
                   {"load_configuration", false},
                   {"load_configuration_location", "./wavefunction.in"},
-                  {"recalculate_z_on_load", false},
                   {"save_configuration", false},
                   {"save_configuration_location", "./wavefunction.out"},
                   {"energy_correction", {{"external", false},
@@ -138,6 +138,7 @@ public:
     // helper function
     void init_Solver()
     {
+        optutil::normalize_checkpoint_options(opt);
         num_iter                   = opt["num_iterations"];
         report_interval            = opt["report_interval"];
         ref_det_occ                = opt.at("ref_det_occ").template get<std::vector<int>>();
@@ -431,6 +432,7 @@ public:
 
         output_header();
 
+        size_t visits = 0;
         while (!early_stop && iterations < num_iter)
         {
             const size_t iterations_in_batch =
@@ -464,7 +466,9 @@ public:
                 timer.measure("Wave Function Update", [&]()
                               {
                     vec_xz.set_scale(scale_factor);
-                    vec_xz.update_coordinate(det_picked, h, sub_xz, z_threshold_); });
+                    // sub_xz is deduplicated
+                    // visits = original number for output & z_threshold_search
+                    visits = vec_xz.update_coordinate(det_picked, h, sub_xz, z_threshold_); });
 
                 // Energy Estimate
                 timer.measure("Energy Estimate", [&]()
@@ -495,7 +499,7 @@ public:
                         dx_accumulated,
                         x_size,
                         xz_size,
-                        sub_xz.size(),
+                        visits,
                         time_elpse.count());
 
             if (early_stop) break;
@@ -506,7 +510,7 @@ public:
                 const size_t table_size = vec_xz.size();
                 const size_t growth = table_size > last_table_size ? table_size - last_table_size : 0;
                 auto inc_ratio =
-                    1000.0 * growth / std::max<size_t>(1, sub_xz.size()) / iterations_in_batch;
+                    1000.0 * growth / std::max<size_t>(1, visits) / iterations_in_batch;
                 if ((inc_ratio >= 1) &&
                     (table_size > 0.9 * vec_xz.max_load_factor() * vec_xz.capacity()))
                 {
@@ -575,24 +579,6 @@ public:
                 return load_status;
             }
             vec_xz.apply_energy_shift(h.get_shift());
-            if (opt["recalculate_z_on_load"]) {
-                wff_type my_wff, sub_xz;
-                if constexpr (W::NSTATES_val == 1) {
-                    my_wff = vec_xz.variational_coefficient_fragment();
-                } else {
-                    vec_xz.loop([&](const auto &val) {
-                        my_wff.push_back(val.first, val.second);
-                    });
-                }
-                vec_xz.clear();
-                vec_xz.update_coordinate(my_wff, h, sub_xz,
-                                         opt["z_threshold"]);
-                std::cout << "Number of determinants in current wave function: "
-                          << vec_xz.size_x() << " | " << vec_xz.size_z() << std::endl;
-                vec_xz.compute_variational_energy();
-                std::cout << "Current variational energy: " << vecmath::index(vec_xz.get_variational_energy(), 0) << std::endl;
-
-            }
         }
         int result = solve(h, *coord_pick, *coord_update, vec_xz);
         if (opt["save_configuration"]) {

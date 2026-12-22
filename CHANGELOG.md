@@ -5,6 +5,41 @@ This project follows [Semantic Versioning](https://semver.org/) and Git Flow bra
 
 ---
 
+## [v1.2.2] - 2026-12-22
+
+### Wavefunction updates and coordinate selection
+
+* Serial and OpenMP updates organize contributions by destination, correct the
+  selected coordinates' `z` values, and retain one final snapshot per candidate.
+  Coordinate selection scores these snapshots directly, avoiding repeated
+  wavefunction lookups.
+* MPI selection uses the final per-destination records on each rank. Local
+  top-k selection and the root merge no longer repeat candidate deduplication.
+* Excitation generation and compression screening formulas are unchanged.
+  OpenMP processes contributions to the same determinant in source order;
+  compressed trajectories and floating-point ties can differ from older versions.
+
+### Compatibility
+
+* Checkpoint loading restores stored `x` and `z` without reconstructing `Hx`.
+  The obsolete `recalculate_z_on_load: false` option is accepted and discarded;
+  `true` is rejected with an explanatory error.
+* Custom C++ overrides of `CoordinatePick::operator()` must accept candidates
+  as `const wff_type &`. Callers must supply unique, finally corrected candidate
+  rows. Serial Hamiltonians without diagonal caching still need only the
+  single-argument `get_column(det)` interface.
+* Document `coordinate_pick_threads`: default `1`, or `0` to use the OpenMP
+  maximum. This option controls selection threads, not wavefunction update threads.
+
+### Tests
+
+* Add final-snapshot selection tests for serial and OpenMP solvers, including
+  repeated destinations, custom scores, and exception propagation.
+* Extend MPI coverage for duplicate contributions and ties across ranks.
+* Add compressed-checkpoint restart and checkpoint selection coverage.
+
+---
+
 ## [v1.2.1] - 2026-12-21
 
 ### Screen z updates using updated total coefficients

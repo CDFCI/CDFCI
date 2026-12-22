@@ -36,7 +36,7 @@
 /* version */
 #define CDFCI_VERSION_MAJOR 1 // for incompatible API changes
 #define CDFCI_VERSION_MINOR 2 // for adding functionality in a backwards-compatible manner
-#define CDFCI_VERSION_PATCH 1 // for backwards-compatible bug fixes
+#define CDFCI_VERSION_PATCH 2 // for backwards-compatible bug fixes
 
 /* macros */
 
