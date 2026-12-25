@@ -108,7 +108,8 @@ Most example JSONs follow the structure below (keys may differ per solver):
             "num_coordinates": 1,
             "num_iterations": 150000,
             "report_interval": 10000,
-            "stopping_dx_threshold": 1e-10,
+            "residual_threshold": 1e-8,
+            "residual_check_interval": 1000,
             "verbose": 2,
             "z_threshold": 0,
             "z_threshold_search": false
@@ -145,7 +146,9 @@ Most example JSONs follow the structure below (keys may differ per solver):
 * `coordinate_update`: update strategy (e.g., `ls` line‑search, only works with `gcd_grad`; `eig` block eigen solve).
 * `num_coordinates`: 1 for classic CDFCI; >1 for block/multi‑coordinate.
 * `num_iterations`, `report_interval`: loop control and logging frequency.
-* `stopping_*`: convergence gates (currently supports `stopping_dx_threshold` and `stopping_dx_damping_factor`).
+* `residual_threshold` (default 1e-8 Ha) bounds each target's normalized Ritz residual. All solvers use stored X and Z, so compression can underestimate residuals.
+* `residual_check_interval` (default 1000) sets the check frequency independently of reporting. A final check always runs.
+* `stopping_dx_threshold` is deprecated. Positive values are ignored with a warning. Zero disables early exit. `stopping_dx_damping_factor` only affects the logged update norm.
 * `ref_det_occ` (optional): the occupied spin-orbitals of the explicit reference determinant; if omitted, **HF** from FCIDUMP is used. reference determinant. The spin-orbitals number from 0.
 * `z_threshold` The coefficient compression cutoff epsilon. The larger it is, the smaller the wavefunction is, and the larger the error is. If it is 0, the algorithm will converge to the true ground state. Default `0`.
 * `z_threshold_search` If it is true, the package will try to find a `z_threshold` such that the wavefunction can be fitted into the `max_memory` GB memory. The package will increase `z_threshold` by 10 times and restart the calculation if the wavefunction gets too large. Warning: it is experimental and may not always work. Default `false`.

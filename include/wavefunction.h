@@ -22,6 +22,7 @@
 #include "container.h"
 #include "determinant.h"
 #include "hamiltonian.h"
+#include <algorithm>
 #include <cmath>
 #include <exception>
 #include <limits>
@@ -40,13 +41,13 @@
     void update_##NAME(data_matrix_type inc) {                         \
          add_assign(MEMBER, to_quad_precision(inc)); }
 
-#define IDX(i, j) ((i) + (j) * (NSTATES))
+#define IDX(i, j) ((i) + (j) * (CAPACITY))
 #define X(i) ((i))
-#define Z(i) ((i) + (NSTATES))
+#define Z(i) ((i) + (CAPACITY))
 
 using namespace vecmath;
 
-template <typename Container, int NSTATES = 1>
+template <typename Container, int CAPACITY = 1>
 class WaveFunctionBase
 {
 public:
@@ -57,15 +58,13 @@ public:
     using iterator = typename Container::iterator;
     using const_iterator = typename Container::const_iterator;
 
-    using data_type = std::conditional_t<(NSTATES == 1), NumericalType, std::array<NumericalType, NSTATES>>;
-    using data_matrix_type = std::conditional_t<(NSTATES == 1), NumericalType, std::array<NumericalType, NSTATES * NSTATES>>;
-    using quad_data_type = std::conditional_t<(NSTATES == 1), QUAD_PRECISION, std::array<QUAD_PRECISION, NSTATES>>;
-    using quad_data_matrix_type = std::conditional_t<(NSTATES == 1), QUAD_PRECISION, std::array<QUAD_PRECISION, NSTATES * NSTATES>>;
+    using data_type = std::conditional_t<(CAPACITY == 1), NumericalType, std::array<NumericalType, CAPACITY>>;
+    using data_matrix_type = std::conditional_t<(CAPACITY == 1), NumericalType, std::array<NumericalType, CAPACITY * CAPACITY>>;
+    using quad_data_type = std::conditional_t<(CAPACITY == 1), QUAD_PRECISION, std::array<QUAD_PRECISION, CAPACITY>>;
+    using quad_data_matrix_type = std::conditional_t<(CAPACITY == 1), QUAD_PRECISION, std::array<QUAD_PRECISION, CAPACITY * CAPACITY>>;
 
-    using count_delta_type = std::ptrdiff_t;
-
-    static constexpr int NSTATES_val = NSTATES; // number of states stored
-    int num_states = 1; // number of states desired
+    static constexpr int STATE_CAPACITY = CAPACITY;
+    int num_working_states = CAPACITY; // active columns, with CAPACITY as the physical stride
 
 protected:
     /* Data */
@@ -138,29 +137,52 @@ public:
 
     size_t capacity() const { return capacity_; }
 
-    void compute_variational_energy()
+    // Ground state: normalize wavefunction
+    // Excited states: solve AU = BUΛ
+    void compute_variational_energy(Eigen::MatrixXd *U = nullptr)
     {
-        if constexpr (NSTATES == 1) {
+        if constexpr (CAPACITY == 1) {
+            const double xx = static_cast<double>(norm_square_[0]);
+            if (U && (!(xx > 0) || !std::isfinite(xx)))
+                throw std::runtime_error("Invalid norm for a single Ritz state.");
             energy_ = dot_product_ / norm_square_[0];
+            if (U) {
+                if (!std::isfinite(energy_))
+                    throw std::runtime_error("Non-finite Ritz energy.");
+                U->resize(1, 1);
+                (*U)(0, 0) = 1.0 / std::sqrt(xx);
+            }
         }
         else {
-            Eigen::MatrixXd A(num_states, num_states);
-            Eigen::MatrixXd B(num_states, num_states);
+            Eigen::MatrixXd A(num_working_states, num_working_states);
+            Eigen::MatrixXd B(num_working_states, num_working_states);
 
-            for (int i = 0; i < num_states; ++i)
-            for (int j = 0; j < num_states; ++j)
+            for (int i = 0; i < num_working_states; ++i)
+            for (int j = 0; j < num_working_states; ++j)
             {
                 A(i, j) = dot_product_[IDX(i, j)];
                 B(i, j) = norm_square_[0][IDX(i, j)];
             }
 
-            Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::MatrixXd> solver(A, B);
+            // Eigen's generalized solver does not report a failed Cholesky
+            // factorization of B. Check it only when extracting physical states.
+            if (U && (!A.allFinite() || !B.allFinite() || B.llt().info() != Eigen::Success))
+                throw std::runtime_error("Ritz matrices must be finite with positive definite X^T X.");
 
-            if (solver.info() != Eigen::Success) {
-                throw std::runtime_error("General Eigensolver failed");
+            Eigen::GeneralizedSelfAdjointEigenSolver<Eigen::MatrixXd> solver(
+                A, B, U ? Eigen::ComputeEigenvectors : Eigen::EigenvaluesOnly);
+            if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite())
+                throw std::runtime_error("Generalized Ritz eigensolver failed.");
+
+            if (U) {
+                const auto &vectors = solver.eigenvectors();
+                const Eigen::MatrixXd gram = vectors.transpose() * B * vectors;
+                if (!gram.allFinite() || !gram.isIdentity(1e-10))
+                    throw std::runtime_error("Ritz states are not orthonormal in the X^T X metric.");
+                *U = vectors;
             }
 
-            for (int i = 0; i < num_states; ++i)
+            for (int i = 0; i < num_working_states; ++i)
                 energy_[i] = solver.eigenvalues()[i];
         }
     }
@@ -187,14 +209,18 @@ public:
 
     data_type get_grad(const data_type &x, const data_type &z) const
     {
-        data_matrix_type xx = get_xx_double();
-        if constexpr (NSTATES == 1) {
+        return get_grad(x, z, get_xx_double());
+    }
+
+    data_type get_grad(const data_type &x, const data_type &z, const data_matrix_type &xx) const
+    {
+        if constexpr (CAPACITY == 1) {
             return (x * xx + z);
         } else {
             data_type g = {};
-            for (int i = 0; i < NSTATES; ++i) {
+            for (int i = 0; i < num_working_states; ++i) {
                 g[i] = z[i];
-                for (int k = 0; k < NSTATES; ++k)
+                for (int k = 0; k < num_working_states; ++k)
                     g[i] += x[k] * xx[IDX(k, i)];
             }
             return g;
@@ -203,47 +229,57 @@ public:
 
     /* Helper function */
     quad_data_matrix_type to_quad_precision(const data_matrix_type &input) const {
-        if constexpr (NSTATES == 1) {
+        if constexpr (CAPACITY == 1) {
             return static_cast<QUAD_PRECISION>(input);
         } else {
             quad_data_matrix_type result = {};
-            for (size_t i = 0; i < NSTATES * NSTATES; ++i) {
-                result[i] = static_cast<QUAD_PRECISION>(input[i]);
-            }
+            for (int j = 0; j < num_working_states; ++j)
+                for (int i = 0; i < num_working_states; ++i)
+                    result[IDX(i, j)] = static_cast<QUAD_PRECISION>(input[IDX(i, j)]);
             return result;
         }
     }
 
     data_matrix_type to_double_precision(const quad_data_matrix_type &input) const {
-        if constexpr (NSTATES == 1) {
+        if constexpr (CAPACITY == 1) {
             return static_cast<NumericalType>(input);
         } else {
             data_matrix_type result = {};
-            for (size_t i = 0; i < NSTATES * NSTATES; ++i) {
-                result[i] = static_cast<NumericalType>(input[i]);
-            }
+            for (int j = 0; j < num_working_states; ++j)
+                for (int i = 0; i < num_working_states; ++i)
+                    result[IDX(i, j)] = static_cast<NumericalType>(input[IDX(i, j)]);
             return result;
         }
     }
 
+    void add_xz_outer(const data_type &left, const data_type &right)
+    {
+        if constexpr (CAPACITY == 1)
+            dot_product_ += left * right;
+        else
+            for (int j = 0; j < num_working_states; ++j)
+                for (int i = 0; i < num_working_states; ++i)
+                    dot_product_[IDX(i, j)] += left[i] * right[j];
+    }
+
     /* Debug function */
     void print_xx_xz(data_matrix_type &xx, data_matrix_type &xz) {
-        if constexpr (NSTATES == 1) {
+        if constexpr (CAPACITY == 1) {
             std::cout << "xx = " << static_cast<NumericalType>(xx)
                       << std::endl;
             std::cout << "xz = " << static_cast<NumericalType>(xz)
                       << std::endl;
         } else {
             std::cout << "xx = " << std::endl;
-            for (size_t i = 0; i < NSTATES; i++) {
-                for (size_t j = 0; j < NSTATES; j++) {
+            for (int i = 0; i < num_working_states; i++) {
+                for (int j = 0; j < num_working_states; j++) {
                     std::cout << static_cast<NumericalType>(xx[IDX(i, j)]) << " ";
                 }
                 std::cout << std::endl;
             }
             std::cout << "xz = " << std::endl;
-            for (size_t i = 0; i < NSTATES; i++) {
-                for (size_t j = 0; j < NSTATES; j++) {
+            for (int i = 0; i < num_working_states; i++) {
+                for (int j = 0; j < num_working_states; j++) {
                     std::cout << static_cast<NumericalType>(xz[IDX(i, j)]) << " ";
                 }
                 std::cout << std::endl;
@@ -261,12 +297,12 @@ public:
         data_matrix_type xx = {};
         data_matrix_type xz = {};
         for (auto it = begin(); it != end(); ++it) {
-            if constexpr (NSTATES == 1) {
+            if constexpr (CAPACITY == 1) {
                 xx += it->second[0] * it->second[0];
                 xz += it->second[0] * it->second[1];
             } else {
-                for (size_t i = 0; i < NSTATES; i++)
-                for (size_t j = 0; j < NSTATES; j++)
+                for (int i = 0; i < num_working_states; i++)
+                for (int j = 0; j < num_working_states; j++)
                 {
                     xx[IDX(i, j)] += it->second[X(i)] * it->second[X(j)];
                     xz[IDX(i, j)] += it->second[X(i)] * it->second[Z(j)];
@@ -277,11 +313,11 @@ public:
     }
 };
 
-template <typename Container, int NSTATES = 1>
-class WaveFunctionFragment : public WaveFunctionBase<Container, NSTATES>
+template <typename Container, int CAPACITY = 1>
+class WaveFunctionFragment : public WaveFunctionBase<Container, CAPACITY>
 {
 public:
-    using Base = WaveFunctionBase<Container, NSTATES>;
+    using Base = WaveFunctionBase<Container, CAPACITY>;
     using typename Base::key_type;
     using typename Base::mapped_type;
     using typename Base::hasher;
@@ -289,7 +325,6 @@ public:
     using typename Base::iterator;
     using typename Base::const_iterator;
     using value_type = typename Container::value_type;
-    using typename Base::count_delta_type;
 
 protected:
     using Base::data_;
@@ -299,7 +334,7 @@ protected:
     using Base::capacity_;
 
     // A fragment carries signed changes, never wavefunction nonzero totals.
-    count_delta_type z_count_delta_ = 0;
+    int z_count_delta_ = 0;
 
 public:
     WaveFunctionFragment(size_t capacity_ = 16)
@@ -311,8 +346,8 @@ public:
         z_count_delta_ = 0;
     }
 
-    count_delta_type z_count_delta() const { return z_count_delta_; }
-    void add_z_count_delta(count_delta_type delta)
+    int z_count_delta() const { return z_count_delta_; }
+    void add_z_count_delta(int delta)
     {
 #ifdef _OPENMP
 #pragma omp atomic update
@@ -326,20 +361,20 @@ public:
     void push_back(const key_type &det, const mapped_type &val) { data_.emplace_back(det, val); }
     void push_back(key_type &&det, mapped_type &&val) { data_.emplace_back(std::move(det), std::move(val)); }
 
-    void append(WaveFunctionFragment<Container, NSTATES> &sub_xz)
+    void append(WaveFunctionFragment<Container, CAPACITY> &sub_xz)
     { data_.append(sub_xz); }
 };
 
-template <typename Container, int NSTATES = 1, bool CACHE_HII = false>
+template <typename Container, int CAPACITY = 1, bool CACHE_HII = false>
 class WaveFunction : public WaveFunctionBase<typename Container::template rebind<
-    std::array<NumericalType, 2 * NSTATES + (CACHE_HII ? 1 : 0)>>, NSTATES>
+    std::array<NumericalType, 2 * CAPACITY + (CACHE_HII ? 1 : 0)>>, CAPACITY>
 {
 public:
     static constexpr bool cache_hii = CACHE_HII;
-    static_assert(!CACHE_HII || NSTATES == 1, "H_ii caching supports one state");
+    static_assert(!CACHE_HII || CAPACITY == 1, "H_ii caching supports one state");
     using container_type = typename Container::template rebind<
-        std::array<NumericalType, 2 * NSTATES + (CACHE_HII ? 1 : 0)>>;
-    using Base = WaveFunctionBase<container_type, NSTATES>;
+        std::array<NumericalType, 2 * CAPACITY + (CACHE_HII ? 1 : 0)>>;
+    using Base = WaveFunctionBase<container_type, CAPACITY>;
     using typename Base::key_type;
     using typename Base::mapped_type;
     using typename Base::hasher;
@@ -348,13 +383,12 @@ public:
     using typename Base::const_iterator;
     using ContainerVectorType =
         ContainerVector<key_type, mapped_type, hasher, key_equal>;
-    using wff_type = WaveFunctionFragment<ContainerVectorType, NSTATES>;
+    using wff_type = WaveFunctionFragment<ContainerVectorType, CAPACITY>;
 
     using typename Base::data_type;
     using typename Base::data_matrix_type;
     using typename Base::quad_data_type;
     using typename Base::quad_data_matrix_type;
-    using typename Base::count_delta_type;
 
 protected:
     /* Data */
@@ -367,7 +401,7 @@ protected:
     // Only the main wavefunction owns nonnegative nonzero counts.
     std::array<size_t, 2> size_ = {};
 
-    static void apply_count_delta(size_t &count, count_delta_type delta)
+    static void apply_count_delta(size_t &count, int delta)
     {
         if (delta >= 0) {
             const auto increase = static_cast<size_t>(delta);
@@ -408,9 +442,8 @@ public:
     size_t size_x() const { return size_[0]; }
     size_t size_z() const { return size_[1]; }
 
-    // Commit signed changes only after the corresponding parallel updates finish.
-    void apply_x_count_delta(count_delta_type delta) { apply_count_delta(size_[0], delta); }
-    void apply_z_count_delta(count_delta_type delta) { apply_count_delta(size_[1], delta); }
+    void apply_x_count_delta(int delta) { apply_count_delta(size_[0], delta); }
+    void apply_z_count_delta(int delta) { apply_count_delta(size_[1], delta); }
 
     // Call after loading/initialization and any Hamiltonian energy shift.
     // Every stored row then has an ordinary double H_ii in its third slot.
@@ -426,8 +459,7 @@ public:
         }
     }
 
-    // Reuse a stored diagonal; fill an unset cache under the entry lock.
-    // A missing determinant is evaluated without inserting a coefficient row.
+    // Reuse a stored diagonal if possible
     template <typename H>
     NumericalType get_diagonal(const H &ham, key_type det)
     {
@@ -445,7 +477,6 @@ public:
 
     NumericalType max_load_factor() const { return max_load_factor_; }
 
-    // Keep b, c^T b, counts, and cached H_ii in the shifted Hamiltonian's origin.
     void apply_energy_shift(NumericalType shift)
     {
         data_.loop([&](auto &entry) {
@@ -514,7 +545,6 @@ public:
 
     mapped_type local_get_value_or_zero(const key_type &det) const
     {
-        // Missing coefficients are zero; a missing diagonal is unknown, not 0.
         mapped_type value = empty_record();
         auto found = data_.find_val(det);
         if (found)
@@ -536,8 +566,6 @@ public:
         local_add_z_and_get_x(det, dz);
     }
 
-    // A local hash-table transaction: read immutable x and add dz under the
-    // same key lookup/lock. The caller decides whether an absent key is kept.
     data_type local_add_z_and_get_x(key_type &det, data_type dz)
     {
         const auto old_value = add_z_entry(det, dz);
@@ -548,9 +576,7 @@ public:
         return slice_first_half(old_value);
     }
 
-    // Add dz to z[det] and return the change in the number of nonzero z entries
-    // (+1, 0, or -1). The batch caller sums these changes before updating size_z.
-    count_delta_type local_add_z_and_get_size_delta(key_type &det, data_type dz)
+    int local_add_z_and_get_size_delta(key_type &det, data_type dz)
     {
         const auto old_value = add_z_entry(det, dz);
         auto new_value = old_value;
@@ -580,7 +606,7 @@ public:
         this->compute_variational_energy();
     }
 
-    /* Update x and related scalars. */
+    /* Update x or z */
     data_type update_x(key_type &det, data_type dx)
     {
         const auto vec_xz = add_x_entry(det, dx);
@@ -588,22 +614,17 @@ public:
         // Update xx, xz and size
         // (x + dx)'*(x + dx) = x'*x + dx'*x + x'*dx +  dx'*dx
         // (x + dx)'*(z + dz) = x'*z + dx'*z + (x+dx)'*dz (the third part updated later)
-        if constexpr (NSTATES == 1) {
+        if constexpr (CAPACITY == 1) {
             this->update_xx(2.0 * vec_xz[0] * dx + dx * dx);
             this->update_xz(vec_xz[1] * dx);
         } else {
-            // update xx
-            data_matrix_type delta_xx = {};
-            for (size_t i = 0; i < NSTATES; i++)
-                for (size_t j = 0; j < NSTATES; j++)
-                    delta_xx[IDX(i, j)] = dx[i] * vec_xz[X(j)] + vec_xz[X(i)] * dx[j] + dx[i] * dx[j];
-            this->update_xx(delta_xx);
-            // update xz
-            data_matrix_type delta_xz = {};
-            for (size_t i = 0; i < NSTATES; i++)
-                for (size_t j = 0; j < NSTATES; j++)
-                    delta_xz[IDX(i, j)] = dx[i] * vec_xz[Z(j)];
-            this->update_xz(delta_xz);
+            for (int j = 0; j < this->num_working_states; ++j)
+                for (int i = 0; i < this->num_working_states; ++i)
+                {
+                    norm_square_[0][IDX(i, j)] += dx[i] * vec_xz[X(j)] +
+                        vec_xz[X(i)] * dx[j] + dx[i] * dx[j];
+                    dot_product_[IDX(i, j)] += dx[i] * vec_xz[Z(j)];
+                }
         }
         auto new_value = vec_xz;
         add_assign_first_half(new_value, dx);
@@ -631,72 +652,90 @@ public:
                   wff_type &sub_xz,
                   NumericalType z_threshold = 0.0)
     {
+        auto new_z = accumulate_hx(column, dx, x_new, ham, parent, parent_diagonal, sub_xz, z_threshold);
+        if constexpr (CAPACITY > 1)
+        {
+            sub_xz.num_working_states = this->num_working_states;
+            sub_xz.add_xz_outer(new_z, dx);
+        }
+        return new_z;
+    }
+
+private:
+    template<typename C, typename H>
+    data_type accumulate_hx(C &column, data_type dx, data_type x_new, H &ham,
+                          const key_type &parent, NumericalType parent_diagonal,
+                          wff_type &sub_xz, NumericalType z_threshold)
+    {
         if (z_threshold == 0.0)
             return update_z_impl<false>(column, dx, x_new, ham, parent, parent_diagonal, sub_xz, z_threshold);
         return update_z_impl<true>(column, dx, x_new, ham, parent, parent_diagonal, sub_xz, z_threshold);
     }
 
-private:
     template<bool Compressed, typename C, typename H>
     data_type update_z_impl(C &column, data_type dx, data_type x_new, H &ham,
                             const key_type &parent, NumericalType parent_diagonal,
                             wff_type &sub_xz, NumericalType z_threshold)
     {
         data_type new_z = {}; // Store the recalculated z_i.
-        data_matrix_type delta_xz = {};
+        NumericalType delta_xz = 0;
         NumericalType scale = this->get_scale();
         // Loop over the column
         for (auto &entry : column)
         {
             auto &det = entry.first;
             auto h = entry.second;
-            data_type dz = multiply(dx, h);
-
-            mapped_type vec_xz = {};
             mapped_type val_new = empty_record();
-            add_assign_second_half(vec_xz, dz);
-            add_assign_second_half(val_new, dz);
 
-            count_delta_type new_element =
-                static_cast<int>(!is_zero_on_second_half(val_new));
-            auto update_functor = [&, dz](mapped_type &val) {
+            // Determine whether to insert a new row or update an existing row.
+            bool allow_insert = false;
+            if constexpr (CAPACITY == 1)
+            {
+                val_new[1] = h * dx;
+                if constexpr (Compressed)
+                    allow_insert = std::abs(x_new * h * scale) > z_threshold;
+            }
+            else
+            {
+                for (int i = 0; i < this->num_working_states; ++i)
+                {
+                    val_new[Z(i)] = h * dx[i];
+                    if constexpr (Compressed)
+                        allow_insert |= std::abs(x_new[i] * h * scale) > z_threshold;
+                }
+            }
+            int new_element = !is_zero_on_second_half(val_new);
+            if constexpr (!Compressed) allow_insert = new_element != 0;
+            mapped_type vec_xz = val_new;
+            auto update_functor = [&](mapped_type &val) {
                 if constexpr (CACHE_HII) {
                     if (std::isnan(val[2]))
                         val[2] = ham.get_connected_diagonal(parent, det, parent_diagonal);
                 }
                 new_element = -static_cast<int>(!is_zero_on_second_half(val));
-                add_assign_second_half(val, dz); // z += dz
+                if constexpr (CAPACITY == 1)
+                    val[1] += val_new[1];
+                else
+                    for (int i = 0; i < this->num_working_states; ++i)
+                        val[Z(i)] += val_new[Z(i)];
                 new_element += !is_zero_on_second_half(val);
                 vec_xz = val;
                 return false;
             };
-            // With no compression, only avoid creating empty rows for a zero dz.
-            // The existing-row path below still reads x for exact selected z.
-            bool allow_insert = new_element != 0;
-            if constexpr (Compressed)
-                allow_insert = max_norm(multiply(multiply(x_new, h), scale)) > z_threshold;
+
+            // Insert or update
             if (allow_insert)
             {
                 // Only a missing row needs a new diagonal.
                 if constexpr (CACHE_HII) {
                     if (!update_fn(data_, det, update_functor)) {
                         val_new[2] = ham.get_connected_diagonal(parent, det, parent_diagonal);
-                        vec_xz[2] = val_new[2]; // Keep the candidate snapshot complete on insertion.
+                        vec_xz[2] = val_new[2];
                         upsert(data_, det, update_functor, val_new);
                     }
                 } else {
                     upsert(data_, det, update_functor, val_new);
                 }
-
-                sub_xz.add_z_count_delta(new_element);
-                if constexpr (NSTATES == 1) {
-                    delta_xz += vec_xz[0] * dz;
-                } else {
-                    for (size_t i = 0; i < NSTATES; i++)
-                        for (size_t j = 0; j < NSTATES; j++)
-                            delta_xz[IDX(i, j)] += vec_xz[X(i)] * dz[j];
-                }
-                sub_xz.push_back(det, vec_xz);
             }
             else
             {
@@ -708,40 +747,34 @@ private:
                     updated = true;
                     return false;
                 });
-                if (updated)
-                {
-                    sub_xz.add_z_count_delta(new_element);
-                    if constexpr (NSTATES == 1) {
-                        delta_xz += vec_xz[0] * dz;
-                    } else {
-                        for (size_t i = 0; i < NSTATES; i++)
-                            for (size_t j = 0; j < NSTATES; j++)
-                                delta_xz[IDX(i, j)] += vec_xz[X(i)] * dz[j];
-                    }
-
-                    sub_xz.push_back(det, vec_xz);
-                }
+                if (!updated) continue;
             }
 
-            // Recall that (x + dx)'*(z + dz) = x'*z + dx'*z + (x+dx)'*dz (the third part updated here)
-            // with threshold, we ensure xz = x'*z but not z = Hx.
-
-            // Recalculate z
-            add_assign(new_z, multiply(slice_first_half(vec_xz), h));
+            sub_xz.add_z_count_delta(new_element);
+            sub_xz.push_back(det, vec_xz);
+            if constexpr (CAPACITY == 1)
+            {
+                delta_xz += vec_xz[0] * val_new[1];
+                new_z += vec_xz[0] * h;
+            }
+            else
+                for (int i = 0; i < this->num_working_states; ++i)
+                    new_z[i] += vec_xz[X(i)] * h;
         }
 
-        sub_xz.update_xz(delta_xz); // Do high-precision operations only once
+        if constexpr (CAPACITY == 1) sub_xz.update_xz(delta_xz);
         return new_z;
     }
 
 public:
-    // Emit one final snapshot per touched determinant.
+    // Return one final candidate row per touched determinant.
     // return the original visit count (including repeats)
     template<typename H>
     size_t update_coordinate(wff_type &selected, H &h, wff_type &candidates,
                              NumericalType threshold = 0.0)
     {
         candidates.clear();
+        candidates.num_working_states = this->num_working_states;
         const size_t k = selected.size();
         if (!k) return 0;
 
@@ -809,28 +842,32 @@ public:
             parallel_for(workers, [&](size_t s) {
                 for (size_t task = 0; task < tasks; ++task) {
                     const size_t j = first + task / lanes;
-                    add_assign(exact[s][j], update_z(routes[task][s],
+                    add_assign(exact[s][j], accumulate_hx(routes[task][s],
                         slice_first_half(src[j].second), x_new[j], h, src[j].first,
                         diagonal[j], visits[s], threshold));
                 }
             });
         }
 
-        count_delta_type delta = 0;
+        int delta = 0;
         size_t count = 0;
         for (const auto &part : visits) {
             count += part.size();
             delta += part.z_count_delta();
-            candidates.update_xz(part.get_xz());
+            if constexpr (CAPACITY == 1) candidates.update_xz(part.get_xz());
         }
         candidates.add_z_count_delta(delta);
         this->apply_z_count_delta(delta);
-        this->update_xz(candidates.get_xz());
+        if constexpr (CAPACITY == 1) this->update_xz(candidates.get_xz());
 
         for (size_t j = 0; j < k; ++j) {
             auto &[det, value] = src[j];
             data_type z{};
             for (const auto &part : exact) add_assign(z, part[j]);
+            // After summing all contributions to (H X)_j, add its outer
+            // product with dx_j to X^T Z once, before correcting the stored z.
+            if constexpr (CAPACITY > 1)
+                this->add_xz_outer(z, slice_first_half(value));
             reinsert_new_z(det, z);
             assign_second_half(value, z);
             // Correct the last visit only.
@@ -897,31 +934,45 @@ public:
         mapped_type vec_xz = set_z_entry(det, new_z);
         mapped_type new_value{};
         assign_second_half(new_value, new_z);
-        const count_delta_type size_delta = static_cast<int>(!is_zero_on_second_half(new_value)) -
+        const int size_delta = static_cast<int>(!is_zero_on_second_half(new_value)) -
                                static_cast<int>(!is_zero_on_second_half(vec_xz));
         this->apply_z_count_delta(size_delta);
 
         // Update xz
         // x*(z+dz) = xz + x*dz
-        if constexpr (NSTATES == 1) {
+        if constexpr (CAPACITY == 1) {
             this->update_xz(vec_xz[0] * (new_z - vec_xz[1]));
         } else {
-            data_matrix_type delta_xz = {};
-            for (size_t i = 0; i < NSTATES; i++)
-                for (size_t j = 0; j < NSTATES; j++)
-                    delta_xz[IDX(i, j)] = vec_xz[X(i)] * (new_z[j] - vec_xz[Z(j)]);
-            this->update_xz(delta_xz);
+            data_type correction = {};
+            for (int j = 0; j < this->num_working_states; ++j)
+                correction[j] = new_z[j] - vec_xz[Z(j)];
+            this->add_xz_outer(slice_first_half(vec_xz), correction);
         }
     }
 
+    // loop(f) accepts f(entry) or a read-only f(entry, get_x). The supplied
+    // get_x is valid only during traversal. wf.get_x would relock the table.
     template <typename Func>
     void loop(Func&& f) {
-        data_.loop(std::forward<Func>(f));
+        if constexpr (std::is_invocable_v<Func&, typename container_type::value_type&>)
+            data_.loop(std::forward<Func>(f));
+        else
+            std::as_const(*this).loop(std::forward<Func>(f));
     }
 
     template <typename Func>
     void loop(Func&& f) const {
-        data_.loop(std::forward<Func>(f));
+        if constexpr (std::is_invocable_v<Func&, const typename container_type::value_type&>)
+            data_.loop(std::forward<Func>(f));
+        else
+            data_.loop(std::forward<Func>(f), [](const mapped_type &row) {
+                if constexpr (CAPACITY == 1) return row[0];
+                else {
+                    data_type x;
+                    std::copy_n(row.begin(), CAPACITY, x.begin());
+                    return x;
+                }
+            });
     }
     template <typename Func>
     auto sum(Func &&f) const {

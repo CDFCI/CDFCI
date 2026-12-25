@@ -44,17 +44,22 @@ ctest --test-dir build -R '^cdfci.integrals$' --output-on-failure
 ctest --test-dir build -R '^cdfci.integrals.openmp$' --output-on-failure
 ```
 
-### Coordinate snapshots
+### Coordinate updates
 
-`cdfci.coordinate_snapshots` and its OpenMP variant check multiword keys,
+`cdfci.coordinate_updates` and its OpenMP variant check multiword keys,
 ties, cancellation, compression, multi-state corrections, an empty block,
 and exception propagation with one and two selection threads. Five columns
 share one target across three batches in the two-thread test. The serial
 fixture requires only a one-argument `get_column`.
-The water test ranks freshly read table values independently to verify the
-cached snapshots and the selected block. The MPI metadata tests also verify
-rank-local snapshots before and after exact selected-row corrections, and
-merge disjoint owner sets with tied scores across ranks.
+The water test reads the wavefunction again after each update, ranks the
+rows independently and checks that the solver selected the same block.
+On QUEST water, the tests check the actual thread count during scoring
+for `coordinate_pick_threads` = 1, 2 and 0, reject negative values, and
+compare selected determinants and energies for one and three coordinates.
+The sector solver test also compares XCDFCI iterations, energies, residuals
+and spin in all four water sectors with 2 targets and 5 working states.
+MPI tests compare candidate rows with the local wavefunction before and
+after correcting the selected rows. They also check ties across ranks.
 `cdfci.compressed_restart` resumes the same OpenMP checkpoint in serial and
 OpenMP, with and without energy correction.
 
@@ -252,7 +257,7 @@ A typical directory under `regression_tests/` contains:
 | --- | --- |
 | `input.json` | CDFCI input configuration |
 | `result.txt` | Reference energy and tolerance |
-| `reference.json` | Correction report snapshots and absolute tolerance |
+| `reference.json` | Correction report records and absolute tolerance |
 | `output` | Optional sample output |
 | `README.md` | Optional case-specific documentation |
 

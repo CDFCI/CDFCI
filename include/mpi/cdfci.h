@@ -2,17 +2,17 @@
 #define CDFCI_MPI_SOLVER_H
 
 #ifndef CDFCI_ENABLE_MPI
-#error "mpi_solver.h requires CDFCI_ENABLE_MPI"
+#error "mpi/cdfci.h requires CDFCI_ENABLE_MPI"
 #endif
 
 #include "config.h"
-#include "coordinate_strategy.h"
+#include "solver/coordinate_strategy.h"
 #include "hamiltonian.h"
-#include "mpi_utils.h"
-#include "mpi_hash_batch.h"
+#include "mpi/runtime.h"
+#include "mpi/hash_batch.h"
 #include "option.h"
 #include "wavefunction.h"
-#include "solver_common.h"
+#include "solver/iteration.h"
 #include "perturbation.h"
 #include <algorithm>
 #include <array>
@@ -250,9 +250,9 @@ private:
 };
 
 template <typename H, typename W>
-class MPICDFCISolver
+class MPICDFCISolver : public cdfci_solver::RitzConvergence
 {
-    static_assert(W::NSTATES_val == 1,
+    static_assert(W::STATE_CAPACITY == 1,
                   "The first MPI implementation supports only ground-state CDFCI.");
 
 public:
@@ -272,7 +272,6 @@ public:
                   {"z_threshold_search", false},
                   {"max_wavefunction_size", 1000000},
                   {"max_load_factor", 0.79},
-                  {"stopping_dx_threshold", 1e-10},
                   {"stopping_dx_damping_factor", 0.0},
                   {"load_configuration", false},
                   {"load_configuration_location", "./wavefunction.in"},
@@ -294,8 +293,6 @@ public:
     bool z_threshold_search = false;
     size_t max_wavefunction_size = 1000000;
     NumericalType max_load_factor = 0.79;
-    NumericalType stopping_dx_damping_factor = 0.0;
-    NumericalType stopping_dx_threshold = 1e-10;
     int verbose = 2;
 
     det_type energy_correction_hf;
@@ -307,7 +304,6 @@ public:
     std::vector<EnergyCorrectionResult> energy_correction_history;
     double energy_correction_seconds = 0;
     size_t energy_correction_evaluations = 0;
-    bool converged = false;
     std::vector<double> energy_history;
     size_t hamiltonian_columns = 0; // Global selected columns, counted once per coordinate.
     std::vector<size_t> hamiltonian_columns_history;
@@ -354,8 +350,7 @@ public:
         z_threshold_search = opt["z_threshold_search"];
         max_wavefunction_size = opt["max_wavefunction_size"];
         max_load_factor = opt["max_load_factor"];
-        stopping_dx_damping_factor = opt["stopping_dx_damping_factor"];
-        stopping_dx_threshold = opt["stopping_dx_threshold"];
+        configure_convergence(opt, mpi_rank == root);
         verbose = opt["verbose"];
         const auto &correction = opt.at("energy_correction");
         energy_correction_enabled = correction.at("external").get<bool>();
@@ -386,10 +381,6 @@ public:
             throw std::invalid_argument("mpi_cdfci.num_coordinates should be at least 1.");
         if (z_threshold < 0)
             throw std::invalid_argument("mpi_cdfci.z_threshold should be nonnegative.");
-        if (stopping_dx_threshold < 0)
-            throw std::invalid_argument("mpi_cdfci.stopping_dx_threshold should be nonnegative.");
-        if (stopping_dx_damping_factor < 0 || stopping_dx_damping_factor > 1)
-            throw std::invalid_argument("mpi_cdfci.stopping_dx_damping_factor should be between 0 and 1.");
         if (max_load_factor <= 0 || max_load_factor >= 1)
             throw std::invalid_argument("mpi_cdfci.max_load_factor should be between 0 and 1.");
         if (coord_update_str == "ls" && num_coordinates != 1)
@@ -429,6 +420,7 @@ public:
         energy_correction_seconds = 0;
         energy_correction_evaluations = 0;
         converged = false;
+        state_residuals.clear();
         iterations = 0;
         energy_history.clear();
         hamiltonian_columns = 0;
@@ -437,7 +429,7 @@ public:
         z_size_history.clear();
         time_history.clear();
         W local_wf(max_wavefunction_size, max_load_factor);
-        local_wf.num_states = 1;
+        local_wf.num_working_states = 1;
 
         det_type hf = get_ref_det(h);
         double reference_diagonal = 0;
@@ -513,6 +505,13 @@ public:
         double scale = 1.0;
         double dx_accumulated = 1.0;
         bool early_stop = false;
+        auto residuals = [&]() {
+            const double local = cdfci_solver::local_residual_squared(local_wf, energy);
+            double global = 0;
+            cdfci_mpi::check(MPI_Allreduce(&local, &global, 1, MPI_DOUBLE, MPI_SUM, comm),
+                             "MPI_Allreduce Ritz residual");
+            return std::vector<double>{cdfci_solver::normalized_residual(global, xx)};
+        };
 
         MPITimer timer;
         MPICounters counters;
@@ -526,6 +525,8 @@ public:
             mpi_rank, mpi_size, omp_threads, total_omp_workers, rank_thread_offsets);
         cdfci_mpi::HashByteExchange hash_exchange;
         std::vector<std::vector<std::vector<unsigned char>>> thread_send_buffers;
+        const int pick_threads = coord_pick_threads == 0
+                               ? omp_threads : std::min(coord_pick_threads, omp_threads);
         auto coordinate_pick = CoordinatePick<W>::init(coord_pick_str);
         auto coordinate_update = CoordinateUpdate<H, W>::init(coord_update_str);
         typename W::wff_type det_picked;
@@ -542,7 +543,7 @@ public:
 
                 std::vector<cdfci_mpi::Candidate<det_type>> local_top;
                 timer.measure(MPITimerLabel::SelectLocal, [&]() {
-                    local_top = select_local_top(local_wf, local_candidates, *coordinate_pick);
+                    local_top = select_local_top(local_wf, local_candidates, *coordinate_pick, pick_threads);
                 });
 
                 std::vector<det_type> selected;
@@ -556,6 +557,7 @@ public:
 
                 if (selected.empty())
                 {
+                    check_residuals(iterations, iterations, residuals);
                     early_stop = true;
                     break;
                 }
@@ -709,9 +711,11 @@ public:
                 counters.add(MPICounterLabel::LocalCandidateDets,
                              static_cast<unsigned long long>(local_candidates.size()));
 
-                if (check_convergence(delta_x_I, scale, dx_accumulated))
+                const double squared_norm = std::inner_product(
+                    delta_x_I.begin(), delta_x_I.end(), delta_x_I.begin(), 0.0);
+                update_dx(squared_norm, scale, dx_accumulated);
+                if (check_residuals(iterations, num_iter, residuals))
                 {
-                    converged = true;
                     early_stop = true;
                     break;
                 }
@@ -769,7 +773,8 @@ public:
         result.energy_correction_history = energy_correction_history;
         result.energy_correction_seconds = energy_correction_seconds;
         result.energy_correction_evaluations = energy_correction_evaluations;
-        result.converged = converged;
+        result.state_energies = {result.energy};
+        store_convergence(result);
         return result;
     }
 
@@ -875,10 +880,8 @@ private:
     std::vector<cdfci_mpi::Candidate<det_type>>
     select_local_top(const W &local_wf,
                      const typename W::wff_type &local_candidates,
-                     const CoordinatePick<W> &coordinate_pick) const
+                     const CoordinatePick<W> &coordinate_pick, int threads) const
     {
-        const int threads = coord_pick_threads == 0
-                          ? omp_threads : std::min(coord_pick_threads, omp_threads);
         auto selected = coordinate_pick.select_top(
             local_wf, local_candidates, num_coordinates, threads);
         std::vector<cdfci_mpi::Candidate<det_type>> result;
@@ -932,17 +935,6 @@ private:
         return result;
     }
 
-    bool check_convergence(const std::vector<double> &delta_x_I,
-                           double scale,
-                           double &dx_accumulated) const
-    {
-        const double squared_norm = std::inner_product(
-            delta_x_I.begin(), delta_x_I.end(), delta_x_I.begin(), 0.0);
-        return cdfci_solver::update_convergence(
-            squared_norm, scale, stopping_dx_damping_factor,
-            stopping_dx_threshold, dx_accumulated);
-    }
-
     void output_header() const
     {
         if (verbose == 0 || !cdfci_mpi::is_io_root(comm, root))
@@ -985,6 +977,7 @@ private:
         if (verbose == 0 || !cdfci_mpi::is_io_root(comm, root))
             return;
 
+        write_residuals(std::cout);
         cdfci_solver::write_final(std::cout, ground_state_energy, iterations);
     }
 };

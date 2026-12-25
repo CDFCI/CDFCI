@@ -1,5 +1,5 @@
 #include "test.h"
-#include "solver.h"
+#include "solver/solver.h"
 
 namespace {
 using Record = std::array<double, 2>;
@@ -35,7 +35,7 @@ struct Columns
 TEST_CASE("selection propagates worker exceptions to the caller")
 {
     struct ThrowPick : CoordinatePickGcdGrad<W> {
-        double score(const W::mapped_type &row, const W::data_matrix_type &) const override {
+        double score(const W::mapped_type &row, const W::data_matrix_type &, int) const override {
             if (row[1] == 2.) throw std::runtime_error("score failed");
             return row[1];
         }
@@ -131,7 +131,7 @@ TEST_CASE("selection sees the last corrected value and keeps the per-edge gate")
     CHECK(pick(wf, rows, 3, 2).size() == 0);
 }
 
-TEST_CASE("multi-state snapshots include the exact selected z in every state")
+TEST_CASE("multi-state updates include the exact selected z in every state")
 {
     using Multi = WaveFunction<Table<2>, 2>;
     Multi wf(100);
@@ -152,7 +152,7 @@ TEST_CASE("multi-state snapshots include the exact selected z in every state")
     CHECK(best.begin()->second == wf.local_get_value_or_zero(best.begin()->first));
 }
 
-TEST_CASE("water snapshots agree with a full sort of current table values")
+TEST_CASE("water updates agree with a full sort of current table values")
 {
     using Det = Determinant<1>;
     using H = Hamiltonian<1>;
@@ -186,5 +186,87 @@ TEST_CASE("water snapshots agree with a full sort of current table values")
             wf.update_coordinate(block, *h, rows, threshold);
             wf.compute_variational_energy();
         }
+    }
+}
+
+TEST_CASE("coordinate_pick_threads controls selection without changing the CDFCI trajectory")
+{
+    using H = Hamiltonian<1>;
+    using Water = WaveFunction<Table<1>>;
+    Determinant<1>::constuct_masks();
+    auto h = H::init({{"type", "molecule"}, {"molecule", {
+        {"fcidump_path", "regression_tests/quest/h2o/FCIDUMP"}, {"verbose", 0}}}});
+    Option cfg = {{"num_iterations", 12}, {"report_interval", 1}, {"verbose", 0},
+                  {"stopping_dx_threshold", 0.}, {"coordinate_pick_threads", -1}};
+    CHECK_THROWS_AS((CDFCISolver<H, Water>(cfg)), std::invalid_argument);
+
+    auto check = [&](auto strategy, int coordinates) {
+        struct RecordPick : decltype(strategy) {
+            mutable std::vector<size_t> selected;
+            mutable int scoring_threads = 1;
+#ifdef _OPENMP
+            double score(const Water::mapped_type &row, const double &weight, int num_working_states) const override
+            {
+                // Only the primary thread records the team size.
+                if (omp_get_thread_num() == 0)
+                    scoring_threads = std::max(scoring_threads, omp_get_num_threads());
+                return decltype(strategy)::score(row, weight, num_working_states);
+            }
+#endif
+            Water::wff_type operator()(const Water &wf, const Water::wff_type &rows,
+                                       size_t count, int threads) const override
+            {
+                auto picked = decltype(strategy)::operator()(wf, rows, count, threads);
+                for (const auto &row : picked) selected.push_back(row.first.repr[0]);
+                return picked;
+            }
+        };
+        cfg["num_coordinates"] = coordinates;
+        std::vector<size_t> order;
+        std::vector<double> energies;
+        for (int threads : {1, 2, 0}) {
+            CAPTURE(coordinates);
+            CAPTURE(threads);
+            cfg["coordinate_pick_threads"] = threads;
+            CDFCISolver<H, Water> solver(cfg);
+            RecordPick pick;
+            auto update = CoordinateUpdate<H, Water>::init(solver.coord_update_str);
+            Water wf(4096);
+            REQUIRE(solver.solve(*h, pick, *update, wf) == 0);
+#ifdef _OPENMP
+            const int expected = threads == 0 ? omp_get_max_threads() : threads;
+#else
+            const int expected = 1;
+#endif
+            CHECK(pick.scoring_threads == expected);
+            REQUIRE(solver.energy_history.size() == 12);
+            if (threads == 1) {
+                order = pick.selected;
+                energies = solver.energy_history;
+                CHECK(order.size() == 1 + 11 * coordinates);
+            } else {
+                CHECK(pick.selected == order);
+                for (size_t i = 0; i < energies.size(); ++i)
+                    CHECK(std::abs(solver.energy_history[i] - energies[i]) < 1e-12);
+            }
+        }
+    };
+    check(CoordinatePickGcdGrad<Water>{}, 1);
+    check(CoordinatePickBlockGcdGrad<Water>{}, 3);
+}
+
+TEST_CASE("selection scores working states only, using the allocated stride for Z")
+{
+    using Multi = WaveFunction<Table<2>, 4>;
+    Multi wf(16);
+    wf.num_working_states = 3;
+    Multi::wff_type rows;
+    rows.push_back(key(1), {0., 0., 0., 0., 1., 0., 0., 100.});
+    rows.push_back(key(2), {0., 0., 0., 0., 0., 0., 2., 0.});
+    CoordinatePickGcdGrad<Multi> pick;
+    for (int threads : {1, 2}) {
+        const auto best = pick(wf, rows, 1, threads);
+        REQUIRE(best.size() == 1);
+        CHECK(best.begin()->first.repr == key(2).repr);
     }
 }

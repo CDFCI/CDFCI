@@ -172,15 +172,8 @@ public:
 
     static Result run_xcdfci_json(const std::string& option_json)
     {
-        Option opt = Option::parse(option_json);
         XCDFCIProgramDriver driver;
-        driver.CDFCIProgramDriver::read_input(opt);
-        driver.num_states = opt["num_states"];
-        driver.get_size_t_per_det();
-        driver.get_num_states_preallocated();
-        driver.get_bytes_per_entry();
-        driver.get_max_wavefunction_size();
-        driver.update_option();
+        driver.read_input(Option::parse(option_json));
         return driver.run();
     }
 

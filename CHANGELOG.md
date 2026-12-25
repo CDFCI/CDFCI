@@ -5,6 +5,17 @@ This project follows [Semantic Versioning](https://semver.org/) and Git Flow bra
 
 ---
 
+## [v1.3.0] - 2026-12-25
+
+### Symmetry-aware CDFCI
+
+* Add Abelian determinant symmetry sectors with independent sector searches and
+  symmetry-resolved CDFCI/xCDFCI states, excitation energies and spin metadata.
+* Add sector initialization, state assignment and QUEST/QP2 regression fixtures
+  for symmetry-aware excited-state validation.
+* Reorganize solver, MPI and coordinate-strategy headers and extend the C++
+  result API with sector and state diagnostics.
+
 ## [v1.2.2] - 2026-12-22
 
 ### Wavefunction updates and coordinate selection

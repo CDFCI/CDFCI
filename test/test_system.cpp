@@ -38,20 +38,24 @@ TEST_CASE("storage_capacity")
         return sizeof(typename std::decay_t<decltype(program)>::mapped_type);
     }) == 24);
 
-    for (const int requested : {1, 2, 3, 4, 5, 8, 9, 16}) {
+    for (const int requested : {1, 2, 3, 4, 5, 8, 9, 16, 17, 20, 24, 32}) {
         XCDFCIProgramDriver excited;
-        excited.opt["solver"]["type"] = "xcdfci";
-        excited.num_states = requested;
-        excited.size_t_per_det = 2;
-        excited.get_num_states_preallocated();
-        excited.get_bytes_per_entry();
-        const int allocated = requested <= 2 ? 2 : requested <= 4 ? 4 : requested <= 8 ? 8 : 16;
-        const int expected = 2 * sizeof(size_t) + 2 * allocated * sizeof(NumericalType);
-        CHECK(excited.bytes_per_entry == expected);
         opt["solver"]["type"] = "xcdfci";
         opt["num_states"] = requested;
+        excited.read_input(opt);
+        CHECK(excited.max_wavefunction_size == CDFCIProgramDriver(opt).max_wavefunction_size);
+        excited.size_t_per_det = 2;
+        excited.get_bytes_per_entry();
+        const int allocated = requested <= 2 ? 2 : requested <= 4 ? 4 : requested <= 8 ? 8 : requested <= 16 ? 16 : 32;
+        const int expected = 2 * sizeof(size_t) + 2 * allocated * sizeof(NumericalType);
+        CHECK(excited.bytes_per_entry == expected);
         CDFCIProgramDriver base(opt);
         CHECK(base.bytes_per_entry == expected - sizeof(size_t));
+    }
+    for (const auto &invalid : Option::array({-1, 0, 33, 2.5}))
+    {
+        opt["num_states"] = invalid;
+        CHECK_THROWS_AS(XCDFCIProgramDriver().read_input(opt), std::invalid_argument);
     }
 }
 

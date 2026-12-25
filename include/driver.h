@@ -29,14 +29,6 @@
         });                         \
     }
 
-#define XCDFCI_RUN_CASE(N, NSTATES)                         \
-    case (N * 100 + NSTATES):                               \
-    {                                                       \
-        XCDFCIProgram<N, NSTATES> xcdfci(opt, num_states);  \
-        xcdfci.print_header();                              \
-        return xcdfci.run();                                \
-    }
-
 #define OPTORBFCI_RUN_CASE(N)                   \
     case N:                                     \
     {                                           \
@@ -44,7 +36,7 @@
         return optorbfci.run();                 \
     }
 
-class CDFCIProgramDriver
+class CDFCIProgramDriver : public XCDFCICapacity
 {
 public:
     // Default option values. They will be updated by the input if provided.
@@ -53,11 +45,14 @@ public:
                  {{"type", "molecule"},
           {"molecule",
            {{"fcidump_path", "FCIDUMP"},
+            {"symmetry", {{"enabled", false}, {"point_group", ""}, {"orbsym_convention", ""}}},
             {"verbose", 2}}},
           {"hubbard_k",
            {{"verbose", 2}}}}},
         {"solver",
                  {{"type", "cdfci"},
+          {"symmetry_search", "off"},
+          {"xcdfci", Option::object()},
           {"cdfci",
            {{"verbose", 2},
             {"max_load_factor", 0.79},
@@ -66,6 +61,7 @@ public:
            {{"verbose", 2},
             {"max_load_factor", 0.79},
             {"max_wavefunction_size", 1000000}}}}},
+        {"observables", {{"spin_squared", false}}},
         {"num_states", 1},
         {"verbose", 2},
         {"max_memory", 0.5},
@@ -124,8 +120,40 @@ public:
         return;
     }
 
+    int working_states() const
+    {
+        const int num_target_states = opt.at("num_states").get<int>();
+        return optutil::working_states(opt.at("solver").at("xcdfci"), num_target_states, xcdfci_capacities.back());
+    }
+
     void validate_option()
     {
+        if (opt.contains("symmetry"))
+            throw std::invalid_argument("Use hamiltonian.molecule.symmetry for spatial symmetry options.");
+        const auto &ham = opt.at("hamiltonian");
+        if (ham.contains("molecule") && optutil::symmetry_enabled(ham.at("molecule")) &&
+            ham.at("type") != "molecule")
+            throw std::invalid_argument("Spatial symmetry requires a molecular Hamiltonian.");
+        const auto &solver = opt.at("solver");
+        optutil::spin_squared_enabled(opt);
+        const bool all_sectors = optutil::search_all_sectors(solver);
+        if (solver.at("type") == "cdfci")
+        {
+            optutil::initialization(solver.at("cdfci"), all_sectors);
+            optutil::initial_determinants(solver.at("cdfci"));
+        }
+        if (all_sectors &&
+            (ham.at("type") != "molecule" || !optutil::symmetry_enabled(ham.at("molecule"))))
+            throw std::invalid_argument("solver.symmetry_search requires hamiltonian.molecule.symmetry.enabled.");
+        if (opt.at("solver").at("type") == "xcdfci")
+        {
+            const auto &states = opt.at("num_states");
+            if (!states.is_number_integer() || states < 1 || states > xcdfci_capacities.back())
+                throw std::invalid_argument("num_states must be an integer between 1 and " +
+                                            std::to_string(xcdfci_capacities.back()));
+            working_states();
+            optutil::rdm_states(opt, states.get<int>(), all_sectors);
+        }
         if (verbose < 0)
         {
             throw std::invalid_argument("verbose (" + std::to_string(verbose) +
@@ -154,7 +182,7 @@ public:
     void get_bytes_per_entry()
     {
         if (opt["solver"]["type"] == "xcdfci")
-            bytes_per_value = xcdfci_value_bytes(opt.at("num_states").get<int>());
+            bytes_per_value = xcdfci_value_bytes(working_states());
         else
             bytes_per_value = optutil::energy_correction_enabled(opt)
                 ? sizeof(CDFCIProgram<1, true>::mapped_type)
@@ -164,13 +192,9 @@ public:
 
     static int xcdfci_value_bytes(int states)
     {
-        // XCDFCI rounds up to an instantiated array, including unused states.
-        if (states < 1 || states > 16)
-            throw std::invalid_argument("num_states should be between 1 and 16");
-        if (states <= 2) return sizeof(XCDFCIProgram<1, 2>::mapped_type);
-        if (states <= 4) return sizeof(XCDFCIProgram<1, 4>::mapped_type);
-        if (states <= 8) return sizeof(XCDFCIProgram<1, 8>::mapped_type);
-        return sizeof(XCDFCIProgram<1, 16>::mapped_type);
+        return with_xcdfci_capacity(states, [](auto capacity) {
+            return sizeof(typename XCDFCIProgram<1, decltype(capacity)::value>::mapped_type);
+        });
     }
 
     void get_max_wavefunction_size()
@@ -326,65 +350,36 @@ public:
 class XCDFCIProgramDriver : public CDFCIProgramDriver
 {
 public:
-    int num_states;
-    int num_states_preallocated;   // The template argument NSTATES
+    XCDFCIProgramDriver() { opt["solver"]["type"] = "xcdfci"; }
 
-public:
-    XCDFCIProgramDriver() {}
-
-    XCDFCIProgramDriver(std::string input_file)
+    explicit XCDFCIProgramDriver(const std::string &input_file) : XCDFCIProgramDriver()
     {
         read_input(input_file);
-
-        get_size_t_per_det();
-        get_num_states_preallocated();
-        get_bytes_per_entry();
-        get_max_wavefunction_size();
-        update_option();
     }
 
-    ~XCDFCIProgramDriver() {}
-
-    void read_input(const std::string input_file)
+    void read_input(const std::string &input_file)
     {
-        CDFCIProgramDriver::read_input(input_file);
-        num_states = opt["num_states"];
-        // validate
-        if (num_states < 1)
-        {
-            throw std::invalid_argument("num_states (" + std::to_string(num_states) +
-                                        ") should be greater than 1.");
-        }
-        else if (num_states == 1)
-        {
-            std::cout << "Warning: Only ground-state will be computed. "
-                         "In this case, cdfci is more efficient than xcdfci. "
-                         "We suggest you to use cdfci instead of xcdfci. "
-                         "If this is not intended, specify the number of states "
-                         "that you want to compute."
-                      << std::endl;
-        }
+        read_input(option_from_file(input_file));
     }
 
-    void get_num_states_preallocated()
+    void read_input(Option option)
     {
-        if (num_states <= 2)
-            num_states_preallocated = 2;
-        else if (num_states <= 4)
-            num_states_preallocated = 4;
-        else if (num_states <= 8)
-            num_states_preallocated = 8;
-        else if (num_states <= 16)
-            num_states_preallocated = 16;
-        else
-            throw std::invalid_argument("num_states (" + std::to_string(num_states) +
-                                        ") should be smaller than 16.");
+        CDFCIProgramDriver::read_input(std::move(option));
+        if (opt["solver"]["type"] != "xcdfci")
+            throw std::invalid_argument("XCDFCI requires solver.type = xcdfci.");
+        if (opt["num_states"] == 1)
+            std::cout << "Warning: Only the ground state will be computed. "
+                         "Consider using cdfci for a single state." << std::endl;
     }
 
-    void get_bytes_per_entry()
+    template <int N>
+    Result run_xcdfci() const
     {
-        bytes_per_value = xcdfci_value_bytes(num_states_preallocated);
-        bytes_per_entry = bytes_per_size_t * size_t_per_det + bytes_per_value;
+        return with_xcdfci_capacity(working_states(), [&](auto capacity) {
+            XCDFCIProgram<N, decltype(capacity)::value> program(opt);
+            program.print_header();
+            return program.run();
+        });
     }
 
     Result run() const
@@ -412,24 +407,12 @@ public:
             print_input_option_header();
         }
 
-        switch (size_t_per_det * 100 + num_states_preallocated)
+        switch (size_t_per_det)
         {
-            XCDFCI_RUN_CASE(1, 2)
-            XCDFCI_RUN_CASE(1, 4)
-            XCDFCI_RUN_CASE(1, 8)
-            XCDFCI_RUN_CASE(1, 16)
-            XCDFCI_RUN_CASE(2, 2)
-            XCDFCI_RUN_CASE(2, 4)
-            XCDFCI_RUN_CASE(2, 8)
-            XCDFCI_RUN_CASE(2, 16)
-            XCDFCI_RUN_CASE(3, 2)
-            XCDFCI_RUN_CASE(3, 4)
-            XCDFCI_RUN_CASE(3, 8)
-            XCDFCI_RUN_CASE(3, 16)
-            XCDFCI_RUN_CASE(4, 2)
-            XCDFCI_RUN_CASE(4, 4)
-            XCDFCI_RUN_CASE(4, 8)
-            XCDFCI_RUN_CASE(4, 16)
+        case 1: return run_xcdfci<1>();
+        case 2: return run_xcdfci<2>();
+        case 3: return run_xcdfci<3>();
+        case 4: return run_xcdfci<4>();
         default:
             throw std::invalid_argument(
                 "The XCDFCI program only supports 1 - 4 size_t integers for a Slater determinant. \

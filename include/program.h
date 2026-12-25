@@ -19,13 +19,16 @@
 
 #include <chrono>
 #include <iostream>
+#include <sstream>
 
-#include "solver.h"
+#include "solver/solver.h"
+#include "symmetry/sector_initialization.h"
+#include "symmetry/sector_search.h"
 #include "rdm.h"
 #include "perturbation.h"
 #include "optimizer.h"
 #ifdef CDFCI_ENABLE_MPI
-#include "mpi_solver.h"
+#include "mpi/cdfci.h"
 #endif
 
 template <typename Func>
@@ -41,6 +44,172 @@ void time_block(const std::string& tag, Func&& f)
 #endif
     std::cout << "[Timer] " << tag << " took " << dt << " s\n";
 }
+
+inline std::string multiplicity_name(int m)
+{
+    static const char *names[] = {"Mixed", "Singlet", "Doublet", "Triplet", "Quartet", "Quintet", "Sextet", "Septet"};
+    return m >= 0 && m <= 7 ? names[m] : std::to_string(m);
+}
+
+inline std::string spin_multiplicity(double s2, int ms2)
+{
+    return multiplicity_name(symmetry::spin_multiplicity_number(s2, ms2));
+}
+
+template<class H, class W>
+Result collect_result(const Solver<H, W> &solver, W &wf, bool spin, int ms2,
+                      Eigen::MatrixXd *ritz = nullptr)
+{
+    auto result = solver.get_result();
+    if (!spin && !ritz) return result;
+
+    const auto start = std::chrono::steady_clock::now();
+    // Spin and RDM must use the same Ritz basis, including within degeneracies.
+    Eigen::MatrixXd local;
+    auto &u = ritz ? *ritz : local;
+    wf.compute_variational_energy(&u);
+    if (!spin) return result;
+    const auto c = SpinSquared<W>().compute(wf);
+    for (size_t i = 0; i < result.state_energies.size(); ++i)
+    {
+        const double s2 = u.col(i).dot(c * u.col(i));
+        if (!std::isfinite(s2)) throw std::runtime_error("Non-finite spin expectation.");
+        result.state_spin_squared.push_back(s2);
+    }
+    result.spin_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (solver.verbose > 0)
+    {
+        for (size_t i = 0; i < result.state_spin_squared.size(); ++i)
+        {
+            const double s2 = result.state_spin_squared[i];
+            std::cout << "Ritz S^2 " << i << ": " << std::setprecision(16) << s2
+                      << "  " << spin_multiplicity(s2, ms2) << '\n';
+        }
+        std::cout << "Spin seconds: " << result.spin_seconds << '\n';
+    }
+    return result;
+}
+
+namespace sector
+{
+inline void print_states(const Result &result, std::ostream &out)
+{
+    const bool spin = !result.state_spin_squared.empty();
+    std::ostringstream table;
+    table << "State            Energy (Ha)  Excitation (eV)  Irrep  Local  Converged  Residual (Ha)"
+             "  Cluster  Size";
+    if (spin) table << "               <S^2>  Multiplicity  Assignment";
+    table << '\n';
+    for (size_t i = 0; i < result.states.size(); ++i)
+    {
+        const auto &s = result.states[i];
+        table << std::setw(5) << i << "  " << std::setw(21) << std::fixed << std::setprecision(15) << s.energy
+              << "  " << std::setw(15) << std::setprecision(9) << s.excitation_ev
+              << "  " << std::setw(5) << s.irrep << "  " << std::setw(5) << s.local_index
+              << "  " << std::setw(9) << (s.converged ? "yes" : "no")
+              << "  " << std::setw(13) << std::scientific << std::setprecision(6) << s.residual
+              << "  " << std::setw(7) << s.cluster_id << "  " << std::setw(4) << s.cluster_size;
+        if (spin)
+            table << "  " << std::setw(18) << std::defaultfloat << std::setprecision(12) << s.spin_squared
+                  << "  " << std::setw(12) << multiplicity_name(s.multiplicity)
+                  << "  " << (s.assignment.empty() ? "-" : s.assignment);
+        table << '\n';
+    }
+    out << table.str();
+}
+
+// Solve one symmetry sector using the same procedure for CDFCI and XCDFCI.
+template<class W, int N>
+Result solve_block(Hamiltonian<N> &h, Option solver, int num_target_states,
+                   const std::vector<Determinant<N>> &seeds, SectorResult &block, W &wf, bool spin = false)
+{
+    if constexpr (W::STATE_CAPACITY > 1)
+        solver["xcdfci"]["num_working_states"] = block.working_states;
+    auto local = Solver<Hamiltonian<N>, W>::init(solver, std::min(num_target_states, block.working_states));
+    local->shift_policy = cdfci_solver::EnergyShiftPolicy::center_highest_ritz;
+    if (local->solve(h, wf, {seeds}) != 0)
+        throw std::runtime_error("Solver failed in sector " + block.irrep);
+    block.x_size = wf.size_x();
+    block.z_size = wf.size_z();
+    block.initialization_seconds = local->initialization_seconds;
+    return collect_result(*local, wf, spin, h.ms2);
+}
+
+template<int N, class Run>
+Result run_all(Hamiltonian<N> &h, const Option &solver, int num_target_states, Run run)
+{
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    if (!h.spatial_symmetry)
+        throw std::invalid_argument("all_sectors requires molecular ORBSYM labels.");
+    const auto &options = solver.at(solver.at("type").get<std::string>());
+    const int na = (h.nelec + h.ms2) / 2;
+    const bool excited = solver.at("type") == "xcdfci";
+    const int num_working_states = excited ? options.value("num_working_states", num_target_states) : num_target_states;
+    symmetry::SectorSpace space(*h.spatial_symmetry, na, h.nelec - na, num_target_states, num_working_states);
+    const auto occupation = options.value("ref_det_occ", std::vector<Orbital>{});
+    Determinant<N> ref;
+    if (occupation.empty()) ref = h.get_hartree_fock();
+    for (int p : occupation)
+    {
+        if (p < 0 || p >= h.norb || ref.is_occupied(p))
+            throw std::invalid_argument("Invalid or repeated orbital in ref_det_occ.");
+        ref.set_orbital(p);
+    }
+    const auto mode = excited ? "" : optutil::initialization(options, true);
+    const int limit = excited || mode == "HF" ? 0 : optutil::initial_determinants(options);
+    auto seeds = symmetry::select_sector_seeds(space, ref,
+        [&](auto &det) { return h.get_diagonal(det); }, excited, limit, mode == "CIS");
+    // Only the reference sector can start from HF. Keep the single lowest
+    // diagonal seed (or the unranked fallback) in every other sector.
+    if (mode == "HF") seeds[space.sym.determinant_irrep(ref)] = {ref};
+    const auto setup = std::chrono::duration<double>(Clock::now() - start).count();
+    const bool verbose = options.value("verbose", 2) > 0;
+    Result best;
+    best.energy = std::numeric_limits<double>::infinity();
+    double correction_seconds = 0;
+    size_t evaluations = 0;
+    auto result = symmetry::search_all_sectors(space, [&](int g, int block_working_states) {
+        SectorResult block;
+        block.irrep = space.sym.irrep_name(g);
+        block.working_states = block_working_states;
+        if (verbose) std::cout << "Sector " << block.irrep << ", states " << block_working_states << '\n';
+        cdfci_solver::RestoreShift restore(h);
+        const auto before = Clock::now();
+        auto local = run(seeds[g], block);
+        block.solve_seconds = std::chrono::duration<double>(Clock::now() - before).count();
+        block.converged = local.converged;
+        block.iterations = local.iterations;
+        block.hamiltonian_columns = local.hamiltonian_columns;
+        block.energies = std::move(local.state_energies);
+        block.residuals = std::move(local.state_residuals);
+        block.spin_squared = std::move(local.state_spin_squared);
+        block.spin_seconds = local.spin_seconds;
+        block.residual_threshold = local.residual_threshold;
+        correction_seconds += local.energy_correction_seconds;
+        evaluations += local.energy_correction_evaluations;
+        if (local.energy < best.energy) best = std::move(local);
+        return block;
+    });
+    result.sector_setup_seconds = setup;
+    result.energy_correction = best.energy_correction;
+    result.energy_correction_history = std::move(best.energy_correction_history);
+    result.energy_correction_seconds = correction_seconds;
+    result.energy_correction_evaluations = evaluations;
+    if (verbose)
+    {
+        print_states(result, std::cout);
+        if (!result.state_spin_squared.empty())
+        {
+            double seconds = 0;
+            for (const auto &block : result.sectors) seconds += block.solve_seconds;
+            std::cout << "Sector solve seconds (including spin): " << seconds << '\n';
+        }
+        std::cout << "All sectors converged: " << (result.converged ? "yes" : "no") << '\n';
+    }
+    return result;
+}
+} // namespace sector
 
 template <int N, bool ENERGY_CORRECTION = false>
 class CDFCIProgram
@@ -84,7 +253,7 @@ public:
     {
         opt = option;
         reject_legacy_perturbation();
-        ham_ptr = Hamiltonian<N>::init(opt["hamiltonian"]);
+        ham_ptr = Hamiltonian<N>::init(opt["hamiltonian"], optutil::search_all_sectors(opt.at("solver")));
         init_solver();
     }
 
@@ -103,8 +272,25 @@ public:
     Result run()
     {
         det_type::constuct_masks();
+        const bool spin = optutil::spin_squared_enabled(opt, ham_ptr->uhf);
         wf_type vec_xz;
+        std::optional<Result> sectors;
         time_block("Solver", [&]{
+            if (optutil::search_all_sectors(opt.at("solver")))
+            {
+                double lowest = std::numeric_limits<double>::infinity();
+                sectors = sector::run_all(*ham_ptr, opt.at("solver"), 1, [&](const auto &seeds, auto &block) {
+                    wf_type current;
+                    auto local = sector::solve_block(*ham_ptr, opt.at("solver"), 1, seeds, block, current, spin);
+                    if (opt.contains("rdm") && local.energy < lowest)
+                    {
+                        lowest = local.energy;
+                        vec_xz = std::move(current);
+                    }
+                    return local;
+                });
+                return;
+            }
             if (is_mpi_solver() && opt.contains("rdm"))
                 throw std::invalid_argument("RDM is not supported by mpi_cdfci.");
 #ifdef CDFCI_ENABLE_MPI
@@ -123,12 +309,14 @@ public:
         {
             time_block("RDM computation", [&]{
                 rdm_ptr = std::make_unique<RDM<wf_type>>(
-                    opt["rdm"], static_cast<int>(ham_ptr->norb / 2), ham_ptr->nelec);
+                    opt["rdm"], static_cast<int>(ham_ptr->norb / 2), ham_ptr->nelec,
+                    ham_ptr->spatial_symmetry ? &*ham_ptr->spatial_symmetry : nullptr);
                 rdm_ptr->computeRDM(vec_xz);
                 rdm_ptr->dumpFile();
             });
         }
 
+        if (sectors) return std::move(*sectors);
         if (is_mpi_solver())
         {
 #ifdef CDFCI_ENABLE_MPI
@@ -137,7 +325,7 @@ public:
             throw std::invalid_argument("solver.type = mpi_cdfci requires building with CDFCI_ENABLE_MPI.");
 #endif
         }
-        return solver_ptr->get_result();
+        return collect_result(*solver_ptr, vec_xz, spin, ham_ptr->ms2);
     }
 
     void print_header()
@@ -198,7 +386,7 @@ private:
                 if (mpi_solver_ptr->num_coordinates == 1 && mpi_solver_ptr->coord_update_str != "ls")
                     throw std::invalid_argument("single-rank OpenMP CDFCI requires coordinate_update=ls or auto when num_coordinates=1.");
                 Option fallback = {{"type", "cdfci"}, {"cdfci", mpi_solver_ptr->opt}};
-                solver_ptr = Solver<ham_type, wf_type>::init(fallback);
+                solver_ptr = Solver<ham_type, wf_type>::init(fallback, 1);
                 single_rank_openmp = true;
             }
 #else
@@ -207,7 +395,7 @@ private:
         }
         else
         {
-            solver_ptr = Solver<ham_type, wf_type>::init(opt["solver"]);
+            solver_ptr = Solver<ham_type, wf_type>::init(opt["solver"], 1);
             if (solver_ptr->energy_correction_active() != ENERGY_CORRECTION)
                 throw std::invalid_argument("CDFCI record type must match energy_correction.external; "
                                             "use with_cdfci_program for runtime dispatch");
@@ -228,14 +416,35 @@ auto with_cdfci_program(const Option &opt, Func &&f, Args &...args)
     return f(program);
 }
 
-template <int N, int NSTATES>
+struct XCDFCICapacity
+{
+    // One list drives both the memory budget and the compiled solver specializations.
+    inline static constexpr std::array<int, 5> xcdfci_capacities{2, 4, 8, 16, 32};
+
+    template <size_t I = 0, typename F>
+    static auto with_xcdfci_capacity(int num_working_states, F callback)
+    {
+        constexpr int capacity = xcdfci_capacities[I];
+        if (num_working_states > 0 && num_working_states <= capacity)
+            return callback(std::integral_constant<int, capacity>{});
+        if constexpr (I + 1 < xcdfci_capacities.size())
+            return with_xcdfci_capacity<I + 1>(num_working_states, callback);
+        throw std::invalid_argument("num_working_states must be between 1 and " +
+                                    std::to_string(xcdfci_capacities.back()));
+    }
+};
+
+template<int N>
+Result run_xcdfci_sectors(Hamiltonian<N> &h, const Option &solver, int num_target_states, bool spin);
+
+template <int N, int CAPACITY>
 class XCDFCIProgram
 {
 public:
     using ham_type    = Hamiltonian<N>;
     using det_type    = typename ham_type::det_type;
     using key_type    = det_type;
-    using mapped_type = std::array<NumericalType, 2*NSTATES>;
+    using mapped_type = std::array<NumericalType, 2*CAPACITY>;
     using equal_type  = DeterminantEqual<N>;
 #ifdef CDFCI_SOLVER_SERIAL
     using hash_type      = DeterminantHash<N>;
@@ -244,7 +453,7 @@ public:
     using hash_type      = DeterminantHashRobinhood<N>;
     using container_type = ContainerCuckoo<key_type, mapped_type, hash_type, equal_type>;
 #endif
-    using wf_type = WaveFunction<container_type, NSTATES>;
+    using wf_type = WaveFunction<container_type, CAPACITY>;
     using solver_type = Solver<ham_type, wf_type>;
 
     Option opt;
@@ -253,28 +462,86 @@ public:
 
     std::unique_ptr<solver_type> solver_ptr;
 
-    XCDFCIProgram(Option option, int num_states)
+    const int num_target_states;
+
+    explicit XCDFCIProgram(Option option)
+        : opt(std::move(option)), num_target_states(opt.at("num_states").get<int>())
     {
-        opt = option;
         if (opt.contains("perturbation"))
             throw std::invalid_argument("Top-level perturbation (Hc reconstruction) has been removed.");
-        opt["solver"]["num_states"] = num_states;
-        ham_ptr = Hamiltonian<N>::init(opt["hamiltonian"]);
-        solver_ptr = Solver<ham_type, wf_type>::init(opt["solver"]);
+        ham_ptr = Hamiltonian<N>::init(opt["hamiltonian"], optutil::search_all_sectors(opt.at("solver")));
+        solver_ptr = Solver<ham_type, wf_type>::init(opt["solver"], num_target_states);
     }
 
     ~XCDFCIProgram() {}
 
+private:
+    void dump_rdms(const wf_type &wf, const Eigen::MatrixXd &u, const std::vector<int> &roots) const
+    {
+        // Only this thread builds the temporary state. The parallel square
+        // algorithm works on its own coefficient array, not this hash table.
+        using Single = WaveFunction<ContainerRobinhood<det_type, typename CDFCIProgram<N>::coefficient_type,
+                                                       DeterminantHash<N>, equal_type>>;
+        using Clock = std::chrono::steady_clock;
+        Option cfg = opt.at("rdm");
+        const std::filesystem::path dir = cfg.at("dump_path").get<std::string>();
+        std::optional<typename RDM<Single>::TwoHoleIndex> holes;
+        for (int i : roots)
+        {
+            // Project once per determinant, not once per RDM neighbor lookup.
+            // U normalizes the stored X, so no additional scale factor is needed.
+            const auto start = Clock::now();
+            Single psi(wf.size_x());
+            wf.loop([&](const auto &entry) {
+                double c = 0;
+                for (int j = 0; j < wf.num_working_states; ++j)
+                    c += entry.second[j] * u(j, i);
+                if (c == 0) return;
+                auto det = entry.first;
+                psi.update_x(det, c);
+            });
+            const auto projected = Clock::now();
+            cfg["dump_path"] = (dir / ("state_" + std::to_string(i))).string();
+            RDM<Single> rdm(cfg, ham_ptr->norb / 2, ham_ptr->nelec,
+                            ham_ptr->spatial_symmetry ? &*ham_ptr->spatial_symmetry : nullptr);
+            if (cfg.value("method_2RDM", "auto") == "two_hole" &&
+                cfg.value("compute_2RDM", false) && ham_ptr->nelec > 1 && roots.size() > 1)
+            {
+                // A zero in one projected column does not exclude that row from other roots.
+                if (!holes) holes.emplace(wf, ham_ptr->nelec);
+                rdm.computeTwoHoleRDM(*holes, psi, psi);
+            }
+            else rdm.computeRDM(psi);
+            const auto computed = Clock::now();
+            rdm.dumpFile();
+            const auto written = Clock::now();
+            if (cfg.value("verbose", 1) > 0)
+                std::cout << "RDM state " << i << " seconds: " << std::scientific << std::setprecision(6)
+                          << "project " << std::chrono::duration<double>(projected - start).count()
+                          << " compute " << std::chrono::duration<double>(computed - projected).count()
+                          << " write " << std::chrono::duration<double>(written - computed).count() << '\n';
+        }
+    }
+
+public:
     Result run()
     {
         det_type::constuct_masks();
-        const int solve_status =
-            solver_ptr->solve(*ham_ptr, opt["solver"]["num_states"]);
+        const bool spin = optutil::spin_squared_enabled(opt, ham_ptr->uhf);
+        const bool all_sectors = optutil::search_all_sectors(opt.at("solver"));
+        const auto roots = optutil::rdm_states(opt, num_target_states, all_sectors);
+        if (all_sectors)
+            return run_xcdfci_sectors(*ham_ptr, opt.at("solver"), num_target_states, spin);
+        wf_type wf;
+        const int solve_status = solver_ptr->solve(*ham_ptr, wf);
         if (solve_status != 0) {
             throw std::runtime_error("Solver failed with status " +
                                      std::to_string(solve_status));
         }
-        return solver_ptr->get_result();
+        Eigen::MatrixXd u;
+        auto result = collect_result(*solver_ptr, wf, spin, ham_ptr->ms2, roots.empty() ? nullptr : &u);
+        if (!roots.empty()) dump_rdms(wf, u, roots);
+        return result;
     }
 
     void print_header()
@@ -288,6 +555,17 @@ public:
     }
 };
 
+
+template<int N>
+Result run_xcdfci_sectors(Hamiltonian<N> &h, const Option &solver, int num_target_states, bool spin)
+{
+    return sector::run_all(h, solver, num_target_states, [&](const auto &seeds, auto &block) {
+        return XCDFCICapacity::with_xcdfci_capacity(block.working_states, [&](auto capacity) {
+            typename XCDFCIProgram<N, decltype(capacity)::value>::wf_type wf;
+            return sector::solve_block(h, solver, num_target_states, seeds, block, wf, spin);
+        });
+    });
+}
 
 template <int N>
 class OptOrbFCIProgram

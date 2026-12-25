@@ -2,9 +2,11 @@
 
 [![CDFCI\_Test](https://github.com/CDFCI/CDFCI/actions/workflows/cdfci_test.yml/badge.svg?branch=master)](https://github.com/CDFCI/CDFCI/actions/workflows/cdfci_test.yml)
 
-CDFCI (Coordinate Descent Full Configuration Interaction) is a modern, efficient solver for ground-state electronic structure calculations in quantum chemistry. Implemented in C++17, it supports compression of large-scale sparse wavefunctions and high-performance iterative solution.
+CDFCI (Coordinate Descent Full Configuration Interaction) is a modern, efficient solver for ground-state electronic structure calculations in quantum chemistry. Implemented in C++17, it supports compression of large-scale sparse wavefunctions and high-performance iterative solution. The symmetry-aware solver searches Abelian symmetry sectors independently and reports symmetry-resolved states.
 
 Chinese version: [README_zh.md](doc/README_zh.md)
+
+See the [User Guide](doc/USER_GUIDE.md) for symmetry, sector, and regression-workflow details.
 
 ---
 
@@ -19,6 +21,7 @@ Key features:
 * Memory-aware truncation strategies
 * Optional parallel implementation using OpenMP
 * Optional MPI solver for calculations across multiple nodes
+* Abelian symmetry-sector search with symmetry-resolved excited states and spin diagnostics
 
 ---
 

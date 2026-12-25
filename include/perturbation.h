@@ -108,7 +108,7 @@ template <typename W>
 EnergyCorrectionResult compute_energy_correction(
     const W &wf, const typename W::key_type &hf, bool include_internal = true)
 {
-    static_assert(W::NSTATES_val == 1 && W::cache_hii,
+    static_assert(W::STATE_CAPACITY == 1 && W::cache_hii,
                   "Cached correction requires single-state {c,b,H_ii} records");
     const double norm = static_cast<double>(wf.get_xx());
     if (!(norm > 0) || !std::isfinite(norm))

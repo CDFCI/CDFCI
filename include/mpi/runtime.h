@@ -2,7 +2,7 @@
 #define CDFCI_MPI_UTILS_H
 
 #ifndef CDFCI_ENABLE_MPI
-#error "mpi_utils.h requires CDFCI_ENABLE_MPI"
+#error "mpi/runtime.h requires CDFCI_ENABLE_MPI"
 #endif
 
 #include "determinant.h"

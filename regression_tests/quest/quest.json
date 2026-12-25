@@ -1,0 +1,398 @@
+{
+  "source": "https://github.com/pfloos/QUESTDB/tree/v1.4.0/data/json/MAIN",
+  "attribution": "QUESTDB contributors, https://doi.org/10.5281/zenodo.15671384",
+  "license": "https://creativecommons.org/licenses/by-sa/4.0/",
+  "process": "vertical_excitation",
+  "unit": "eV",
+  "tbe_basis": "aug-cc-pVTZ",
+  "molecules": {
+    "beryllium": {
+      "geometry_id": "beryllium",
+      "sha256": "be77eded3d0751377c45857cd506e8904e7027cca63511d9ba9043005e5ce1bc",
+      "transitions": [
+        {
+          "label": "¹D",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "rydberg",
+          "transition_type": "dou",
+          "transition_id": "6fd0bd60b1d3933bea4f",
+          "tbe": 7.151,
+          "safe": true,
+          "construction": "FCI/AVTZ",
+          "cipsi": {
+            "aug-cc-pVDZ": {
+              "value": 7.225,
+              "uncertainty": 0.0
+            },
+            "aug-cc-pVTZ": {
+              "value": 7.151,
+              "uncertainty": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "BH": {
+      "geometry_id": "BH_GS",
+      "sha256": "2da492f863f528c2ceb7d9d9c3325b5dc5910636d59f0c0bcd3b7a3e4ec097cc",
+      "transitions": [
+        {
+          "label": "¹Π",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "valence",
+          "transition_type": "n.d.",
+          "transition_id": "d8ac8cca79a4ff31dd14",
+          "tbe": 2.901,
+          "safe": true,
+          "construction": "FCI/AVTZ",
+          "cipsi": {
+            "aug-cc-pVDZ": {
+              "value": 2.947,
+              "uncertainty": 0.0
+            },
+            "aug-cc-pVTZ": {
+              "value": 2.901,
+              "uncertainty": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "water": {
+      "geometry_id": "water",
+      "sha256": "d16623f99fb11b02472b1acf765f8b0bccb183dfdd9f1a54f7e16bb62d02250c",
+      "transitions": [
+        {
+          "label": "¹B₁",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "rydberg",
+          "transition_type": "n3s",
+          "transition_id": "3796fc1fe878f20367e1",
+          "tbe": 7.626,
+          "safe": true,
+          "construction": "exFCI/AVTZ",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 7.626,
+              "uncertainty": 0.003
+            }
+          }
+        },
+        {
+          "label": "¹A₂",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "rydberg",
+          "transition_type": "n3p",
+          "transition_id": "65abf6fcc9ac371214f3",
+          "tbe": 9.407,
+          "safe": true,
+          "construction": "exFCI/AVTZ",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 9.407,
+              "uncertainty": 0.007
+            }
+          }
+        },
+        {
+          "label": "¹A₁",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "rydberg",
+          "transition_type": "n3s",
+          "transition_id": "cd45b1d49bf0f02f506b",
+          "tbe": 9.987,
+          "safe": true,
+          "construction": "exFCI/AVTZ",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 9.987,
+              "uncertainty": 0.008
+            }
+          }
+        },
+        {
+          "label": "³B₁",
+          "multiplicity": 3,
+          "symmetry_root": null,
+          "character": "rydberg",
+          "transition_type": "n3s",
+          "transition_id": "6d244027f3c83328a2f5",
+          "tbe": 7.248,
+          "safe": true,
+          "construction": "exFCI/AVTZ",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 7.248,
+              "uncertainty": 0.002
+            }
+          }
+        },
+        {
+          "label": "³A₂",
+          "multiplicity": 3,
+          "symmetry_root": null,
+          "character": "rydberg",
+          "transition_type": "n3p",
+          "transition_id": "c26c7a911bea80e1bc06",
+          "tbe": 9.238,
+          "safe": true,
+          "construction": "exFCI/AVTZ",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 9.238,
+              "uncertainty": 0.002
+            }
+          }
+        },
+        {
+          "label": "³A₁",
+          "multiplicity": 3,
+          "symmetry_root": null,
+          "character": "rydberg",
+          "transition_type": "n3s",
+          "transition_id": "61b2682f51a3d907a3ec",
+          "tbe": 9.538,
+          "safe": true,
+          "construction": "exFCI/AVTZ",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 9.538,
+              "uncertainty": 0.002
+            }
+          }
+        }
+      ]
+    },
+    "dinitrogen": {
+      "geometry_id": "dinitrogen",
+      "sha256": "033d390751ad1b2bca702b9cbd55c2d341624fef009c60c27c59f36a55bf2ae3",
+      "transitions": [
+        {
+          "label": "¹Πg",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "valence",
+          "transition_type": "npi",
+          "transition_id": "14d6d749bb03328322d9",
+          "tbe": 9.319,
+          "safe": true,
+          "construction": "exFCI/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 9.34,
+              "uncertainty": null
+            }
+          }
+        },
+        {
+          "label": "¹Σu⁻",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "valence",
+          "transition_type": "ppi",
+          "transition_id": "ee0a84bbf1cf0ca0f83c",
+          "tbe": 9.877,
+          "safe": true,
+          "construction": "exFCI/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 9.88,
+              "uncertainty": null
+            }
+          }
+        },
+        {
+          "label": "¹Δu",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "valence",
+          "transition_type": "ppi",
+          "transition_id": "a566ff1d2d84d98602fa",
+          "tbe": 10.286,
+          "safe": true,
+          "construction": "exFCI/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 10.29,
+              "uncertainty": null
+            }
+          }
+        },
+        {
+          "label": "¹Σg⁺",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "rydberg",
+          "transition_type": "n3s",
+          "transition_id": "ba86f49e376b8e219948",
+          "tbe": 12.972,
+          "safe": true,
+          "construction": "exFCI/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 12.98,
+              "uncertainty": null
+            }
+          }
+        },
+        {
+          "label": "¹Πu",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "mixed",
+          "transition_type": "n.d.",
+          "transition_id": "4b74fbcdf54443ee6503",
+          "tbe": 13.087,
+          "safe": true,
+          "construction": "CCSDTQP/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 13.17,
+              "uncertainty": null
+            }
+          }
+        },
+        {
+          "label": "¹Σu⁺",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "rydberg",
+          "transition_type": "n3p",
+          "transition_id": "2a02c5f8f562c38a0f7b",
+          "tbe": 13.088,
+          "safe": true,
+          "construction": "CCSDTQP/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 13.09,
+              "uncertainty": null
+            }
+          }
+        },
+        {
+          "label": "¹Πu",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "mixed",
+          "transition_type": "n.d.",
+          "transition_id": "16825862f7f30fa9cbe0",
+          "tbe": 13.417,
+          "safe": true,
+          "construction": "CCSDTQP/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 13.46,
+              "uncertainty": null
+            }
+          }
+        },
+        {
+          "label": "¹Πu",
+          "multiplicity": 1,
+          "symmetry_root": null,
+          "character": "rydberg",
+          "transition_type": "p3s",
+          "transition_id": "69dc249d5217c8820f7f",
+          "tbe": 14.009,
+          "safe": true,
+          "construction": "CCSDTQP/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]"
+        },
+        {
+          "label": "³Σu⁺",
+          "multiplicity": 3,
+          "symmetry_root": null,
+          "character": "valence",
+          "transition_type": "ppi",
+          "transition_id": "9c6e07a2423d7103f025",
+          "tbe": 7.7,
+          "safe": true,
+          "construction": "exFCI/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 7.707,
+              "uncertainty": 0.007
+            }
+          }
+        },
+        {
+          "label": "³Πg",
+          "multiplicity": 3,
+          "symmetry_root": null,
+          "character": "valence",
+          "transition_type": "npi",
+          "transition_id": "3e1aa055afe9bc5dfe07",
+          "tbe": 8.02,
+          "safe": true,
+          "construction": "CCSDTQP/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 8.01,
+              "uncertainty": null
+            }
+          }
+        },
+        {
+          "label": "³Δu",
+          "multiplicity": 3,
+          "symmetry_root": null,
+          "character": "valence",
+          "transition_type": "ppi",
+          "transition_id": "cde8e8947230f0087891",
+          "tbe": 8.867,
+          "safe": true,
+          "construction": "exFCI/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 8.872,
+              "uncertainty": 0.006
+            }
+          }
+        },
+        {
+          "label": "³Σu⁻",
+          "multiplicity": 3,
+          "symmetry_root": null,
+          "character": "valence",
+          "transition_type": "ppi",
+          "transition_id": "895d730a9844fb7f1c05",
+          "tbe": 9.659,
+          "safe": true,
+          "construction": "CCSDTQP/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]",
+          "cipsi": {
+            "aug-cc-pVTZ": {
+              "value": 9.68,
+              "uncertainty": null
+            }
+          }
+        },
+        {
+          "label": "³Πu",
+          "multiplicity": 3,
+          "symmetry_root": null,
+          "character": "valence",
+          "transition_type": "npi",
+          "transition_id": "973d758821f6c7efae3b",
+          "tbe": 11.197,
+          "safe": true,
+          "construction": "CCSDTQP/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]"
+        },
+        {
+          "label": "³Σg⁺",
+          "multiplicity": 3,
+          "symmetry_root": null,
+          "character": "rydberg",
+          "transition_type": "n3s",
+          "transition_id": "f410da67d677a33a5878",
+          "tbe": 12.297,
+          "safe": true,
+          "construction": "CCSDTQP/AVDZ + [CCSDTQ/AVTZ - CCSDTQ/AVDZ]"
+        }
+      ]
+    }
+  }
+}

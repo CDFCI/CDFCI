@@ -17,10 +17,8 @@ fixtures use their own explicit geometries and integral files.
 Each C++ regression starts three fresh solves from the reference determinant:
 correction disabled, scalar PT2, and scalar PT2+Olsen. All use one coordinate,
 uncompressed Hc (`z_threshold=0`), a report at every iteration, and
-`stopping_dx_threshold=1e-10`. The iteration limit of 10000 is a failure guard:
-the test requires `stop_reason=converged` before reaching it. On the initial
-Linux runs, H₂O took 886 iterations and LiH took 512. The stopping iteration
-is not a golden constant because rounding can affect the final tiny updates.
+a normalized Ritz residual tolerance of 1e-8 Ha checked every 1000 iterations.
+Each solve must converge before the 10000 iteration limit.
 
 The tests require every final estimate to agree with independent FCI within
 1e-10 hartree, each final correction to be below 1e-10, and the final internal

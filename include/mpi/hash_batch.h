@@ -1,7 +1,7 @@
 #ifndef CDFCI_MPI_HASH_BATCH_H
 #define CDFCI_MPI_HASH_BATCH_H
 
-#include "mpi_utils.h"
+#include "mpi/runtime.h"
 #include "lib/robin_hood/robin_hood.h"
 #include <algorithm>
 #include <cmath>
@@ -342,7 +342,6 @@ template <typename W>
 class HashUpdateBatch
 {
     using Det = typename W::key_type;
-    using count_delta_type = typename W::count_delta_type;
     struct Entry
     {
         typename W::mapped_type value{};
@@ -356,7 +355,7 @@ class HashUpdateBatch
         Map pending;
         std::vector<size_t> offsets;
         std::vector<double> exact_z;
-        count_delta_type z_count_delta = 0;
+        int z_count_delta = 0;
     };
     std::vector<Shard> shards_;
     int worker_count_ = 1;
@@ -494,7 +493,7 @@ private:
                 auto &entry = insertion.first->second;
                 if (insertion.second)
                 {
-                    // Snapshot target x and z before applying the batch.
+                    // Read the target's x and z before applying the batch.
                     entry.value = wf.local_get_value_or_zero(det);
                 }
                 const size_t source = static_cast<size_t>(p);
@@ -525,8 +524,8 @@ private:
     }
 
 public:
-    // Pending already has a unique entry per destination. Keep its final
-    // snapshot for selection rather than building a second set of keys.
+    // Pending already has a unique entry per destination. Use the updated
+    // rows for selection rather than building a second set of keys.
     void flush(W &wf)
     {
         const int shard_count = static_cast<int>(shards_.size());
@@ -537,7 +536,7 @@ public:
         for (int s = 0; s < shard_count; ++s)
         {
             auto &shard = shards_[static_cast<size_t>(s)];
-            count_delta_type count_delta = 0;
+            int count_delta = 0;
             for (auto &item : shard.pending)
             {
                 auto &entry = item.second;
@@ -554,7 +553,7 @@ public:
             shard.z_count_delta = count_delta;
         }
         // All shard writes have finished; apply their combined size_z change once.
-        count_delta_type z_count_delta = 0;
+        int z_count_delta = 0;
         for (const auto &shard : shards_)
             z_count_delta += shard.z_count_delta;
         wf.apply_z_count_delta(z_count_delta);

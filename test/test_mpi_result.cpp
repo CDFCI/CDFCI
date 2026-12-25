@@ -1,4 +1,4 @@
-#include "../include/mpi_solver.h"
+#include "../include/mpi/cdfci.h"
 #include <iostream>
 #include <cmath>
 
@@ -57,7 +57,7 @@ int check_zero_row_threshold()
                 batch.collect(candidates);
                 for (const auto &[det, row] : candidates) {
                     const auto value = wf.local_get_value_or_zero(det);
-                    check(row[0] == value[0] && row[1] == value[1], "stale MPI snapshot");
+                    check(row[0] == value[0] && row[1] == value[1], "MPI candidate row differs from the updated wavefunction");
                 }
                 check(wf.local_get_value_or_zero(targets[0])[1] == (test.admitted ? test.dz : 0),
                       "wrong threshold decision for a stored zero row");
@@ -103,7 +103,7 @@ int check_zero_row_threshold()
                 batch.collect(candidates);
                 for (const auto &[det, row] : candidates) {
                     const auto value = wf.local_get_value_or_zero(det);
-                    check(row[0] == value[0] && row[1] == value[1], "stale MPI snapshot");
+                    check(row[0] == value[0] && row[1] == value[1], "MPI candidate row differs from the updated wavefunction");
                 }
                 const bool admitted = initial == 2 || test.admitted;
                 const double expected_z = initial == 2
@@ -115,7 +115,7 @@ int check_zero_row_threshold()
                 check(candidates.size() == (admitted ? 1 : 0), "wrong mixed-case candidates");
                 for (double z : exact_z) check(z == 0, "wrong exact selected z for external target");
 
-                // Exact reinsertion replaces an existing snapshot, or adds the
+                // Exact reinsertion replaces an existing candidate, or adds the
                 // selected row if every received edge was screened out.
                 batch.set_exact(wf, target, 7.0);
                 batch.collect(candidates);
@@ -187,6 +187,9 @@ int check_results(Hamiltonian<1> &ham)
                 check(std::isnan(result.energy_correction.internal_residual_norm),
                       "disabled Olsen must not compute an internal residual norm");
             }
+            check(result.state_residuals.size() == 1 && result.residual_threshold == 1e-8 &&
+                  result.converged == (result.state_residuals[0] <= result.residual_threshold),
+                  "missing or inconsistent final residual");
             check(result.iterations == 25, "wrong final iteration");
             check(result.hamiltonian_columns == columns(25), "wrong global column count");
             check(result.hamiltonian_columns_history ==
@@ -195,9 +198,23 @@ int check_results(Hamiltonian<1> &ham)
             check(result.energy_history.size() == result.hamiltonian_columns_history.size(),
                   "energy and work histories do not align");
         }
-        solver.stopping_dx_threshold = 1e6;
-        solver.solve(ham);
-        const auto early = solver.get_result();
+        opt.erase("stopping_dx_threshold");
+        opt["residual_threshold"] = 1e6;
+        opt["residual_check_interval"] = 1;
+        MPICDFCISolver<Hamiltonian<1>, W> early_solver(opt);
+        auto wf = early_solver.solve(ham);
+        const auto early = early_solver.get_result();
+        // Compare against an independent reduction of the distributed rows.
+        double local[2]{}, global[2]{};
+        wf.loop([&](const auto &entry) {
+            const double x = entry.second[0], r = entry.second[1] - early.energy * x;
+            local[0] += r * r;
+            local[1] += x * x;
+        });
+        MPI_Allreduce(local, global, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        check(early.state_residuals.size() == 1 &&
+              std::abs(early.state_residuals[0] - std::sqrt(global[0] / global[1])) < 1e-12,
+              "incorrect global Ritz residual");
         check(early.converged && early.iterations == 1, "expected first-step convergence");
         check(early.hamiltonian_columns == 1 &&
                   early.hamiltonian_columns_history == std::vector<size_t>{1},

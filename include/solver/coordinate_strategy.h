@@ -48,7 +48,7 @@ public:
     static std::unique_ptr<CoordinatePick<W>>
     init(const std::string strategy);
 
-    // Precondition: one row per candidate, containing its final x and z
+    // Requires one row per candidate, containing its final x and z
     // after selected-row corrections. Selection neither deduplicates rows
     // nor refreshes their values from the wavefunction.
     virtual wff_type
@@ -59,7 +59,8 @@ public:
     // Distributed selection uses this strategy for scoring on every rank.
     virtual typename W::data_matrix_type gradient_weight(const W &vec_xz) const = 0;
     virtual NumericalType score(const typename W::mapped_type &value,
-                                const typename W::data_matrix_type &weight) const = 0;
+                                const typename W::data_matrix_type &weight,
+                                int num_working_states) const = 0;
 
     static bool key_less(const key_type &lhs, const key_type &rhs)
     {
@@ -71,8 +72,6 @@ public:
         return false;
     }
 
-    // The update hands us one final snapshot per candidate. Each worker
-    // keeps only its best block. No lookup in the wavefunction is needed.
     std::vector<ScoredCandidate> select_top(
         const W &wf, const wff_type &rows, size_t k, int threads) const
     {
@@ -98,7 +97,7 @@ public:
                 top.reserve(std::min(k, end - begin));
                 for (size_t i = begin; i < end; ++i) {
                     const auto &[det, value] = rows.begin()[i];
-                    ScoredCandidate candidate{det, value, score(value, weight)};
+                    ScoredCandidate candidate{det, value, score(value, weight, wf.num_working_states)};
                     if (top.size() == k) {
                         if (!better(candidate, top.front())) continue;
                         std::pop_heap(top.begin(), top.end(), better);
@@ -158,21 +157,22 @@ public:
     }
 
     NumericalType score(const typename W::mapped_type &value,
-                        const data_matrix_type &xx) const override
+                        const data_matrix_type &xx, int num_working_states) const override
     {
-        data_type x = vecmath::slice_first_half(value);
-        data_type z = vecmath::slice_second_half(value);
-        data_type g = {};
-        if constexpr (W::NSTATES_val == 1) {
-            g = x * xx + z;
-        } else {
-            for (int i = 0; i < W::NSTATES_val; ++i) {
-                g[i] = z[i];
-                for (int k = 0; k < W::NSTATES_val; ++k)
-                    g[i] += x[k] * xx[k + i * W::NSTATES_val];
+        if constexpr (W::STATE_CAPACITY == 1)
+            return std::abs(value[0] * xx + value[1]);
+        else
+        {
+            double norm2 = 0;
+            for (int i = 0; i < num_working_states; ++i)
+            {
+                double g = value[W::STATE_CAPACITY + i];
+                for (int j = 0; j < num_working_states; ++j)
+                    g += value[j] * xx[j + i * W::STATE_CAPACITY];
+                norm2 += g * g;
             }
+            return std::sqrt(norm2);
         }
-        return vecmath::two_norm(g);
     }
 
     /** Select the largest current gradient. */
@@ -184,7 +184,7 @@ public:
     }
 };
 
-template<typename W, typename = std::enable_if_t<W::NSTATES_val == 1>>
+template<typename W, typename = std::enable_if_t<W::STATE_CAPACITY == 1>>
 class CoordinatePickBlockGcdGrad : public CoordinatePick<W>
 {
     using wff_type   = typename W::wff_type;
@@ -203,7 +203,7 @@ public:
     }
 
     NumericalType score(const typename W::mapped_type &value,
-                        const data_matrix_type &weight) const override
+                        const data_matrix_type &weight, int = 1) const override
     {
         return fabs(value[0] * weight + value[1]);
     }
@@ -226,7 +226,7 @@ CoordinatePick<W>::init(const std::string strategy)
     if (strategy == "gcd_grad")
         return std::make_unique<CoordinatePickGcdGrad<W>>();
 
-    if constexpr (W::NSTATES_val == 1)
+    if constexpr (W::STATE_CAPACITY == 1)
         if (strategy == "block_gcd_grad")
             return std::make_unique<CoordinatePickBlockGcdGrad<W>>();
 
@@ -394,7 +394,7 @@ public:
             auto det = det_picked.first;
             auto x   = vecmath::slice_first_half(det_picked.second);
             auto z   = vecmath::slice_second_half(det_picked.second);
-            auto g   = vec_xz.get_grad(x, z);
+            auto g   = vec_xz.get_grad(x, z, xx);
             double dA;
             if (precomputed_hii) {
                 dA = (*precomputed_hii)[p * n + p];
@@ -415,21 +415,31 @@ public:
 
             // Solve: x^3 + b*x^2 + c*x + d = 0
             // with the following b, c, d
-            if constexpr (W::NSTATES_val == 1) {
+            if constexpr (W::STATE_CAPACITY == 1) {
                 auto b = 3 * x;
                 auto c = dA + 2 * x * x + xx;
                 auto d = g;
 
                 result = solve_cubic(b, c, d, depsilon, max_iter);
             } else {
-                auto x2 = vecmath::inner_product(x, x);
-                auto g2 = vecmath::inner_product(g, g);
-                auto gTx = vecmath::inner_product(x, g);
+                double x2 = 0, g2 = 0, gTx = 0;
+                for (int i = 0; i < vec_xz.num_working_states; ++i)
+                {
+                    x2 += x[i] * x[i];
+                    g2 += g[i] * g[i];
+                    gTx += x[i] * g[i];
+                }
 
+                // A one-dimensional sector can start exactly at the stationary point.
+                if (g2 == 0.0)
+                {
+                    vecmath::assign_first_half(det_picked.second, g);
+                    continue;
+                }
                 auto gTxxg = 0.0;
-                for (int i = 0; i < W::NSTATES_val; i++)
-                    for (int j = 0; j < W::NSTATES_val; j++)
-                        gTxxg += g[i] * xx[i + j * W::NSTATES_val] * g[j];
+                for (int i = 0; i < vec_xz.num_working_states; i++)
+                    for (int j = 0; j < vec_xz.num_working_states; j++)
+                        gTxxg += g[i] * xx[i + j * W::STATE_CAPACITY] * g[j];
 
                 auto a = g2;
                 auto b = 3 * gTx;
@@ -448,7 +458,7 @@ public:
 };
 
 /* Solve a local eigenvalue problem to determine stepsize. */
-template<typename H, typename W, typename = std::enable_if_t<W::NSTATES_val == 1>>
+template<typename H, typename W, typename = std::enable_if_t<W::STATE_CAPACITY == 1>>
 class CoordinateUpdateEig : public CoordinateUpdate<H,W>
 {
     using wff_type   = typename W::wff_type;
@@ -562,7 +572,7 @@ template <typename H, typename W>
 std::unique_ptr<CoordinateUpdate<H, W>>
 CoordinateUpdate<H, W>::init(const std::string strategy)
 {
-    if constexpr (W::NSTATES_val == 1) {
+    if constexpr (W::STATE_CAPACITY == 1) {
         if (strategy == "ls")
         {
             return std::make_unique<CoordinateUpdateLS<H, W>>();

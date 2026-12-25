@@ -17,16 +17,20 @@
 #ifndef CDFCI_SOLVER_H
 #define CDFCI_SOLVER_H 1
 
-#include "coordinate_strategy.h"
+#include "solver/coordinate_strategy.h"
 #include "hamiltonian.h"
 #include "option.h"
-#include "solver_common.h"
+#include "solver/iteration.h"
+#include "solver/energy_shift.h"
+#include "symmetry/sector_initialization.h"
 #include "wavefunction.h"
 #include "perturbation.h"
+#include <cassert>
 #include <chrono>
 #include <iomanip>
 #include <memory>
 #include <utility>
+#include <random>
 
 /**
  * @brief Coordinate Descent Full Configuration Interaction (CDFCI) Solver Framework.
@@ -46,7 +50,7 @@
  * to define problem-specific behavior, for example:
  *
  *   - `initialize(...)`: Initialize wavefunction before the main loop.
- *   - `check_convergence(...)`: Define custom stopping criteria.
+ *   - `ritz_residuals(...)`: Evaluate the target Ritz residuals.
  *   - `print_solver_header()`: (Optional) Customize solver output headers.
  *   - ...
  *
@@ -59,7 +63,7 @@
  *   - W: WaveFunction type (must implement coordinate access and updates).
  */
 template <typename H, typename W>
-class Solver
+class Solver : public cdfci_solver::RitzConvergence
 {
 public:
     using det_type = typename W::key_type;
@@ -76,7 +80,6 @@ public:
                   {"z_threshold_search", false},
                   {"max_wavefunction_size", 1000000},
                   {"max_load_factor", 0.79},
-                  {"stopping_dx_threshold", 1e-10},
                   {"stopping_dx_damping_factor", 0.0},
                   {"load_configuration", false},
                   {"load_configuration_location", "./wavefunction.in"},
@@ -88,10 +91,11 @@ public:
                   {"verbose", 2}};
 
     size_t num_iter;                         ///< Total number of coordinate descent iterations to perform.
-    size_t report_interval;                  ///< Interval for reporting progress and checking convergence.
+    size_t report_interval;                  ///< Interval for reporting progress.
     std::string coord_pick_str;              ///< Strategy name for coordinate (determinant) selection.
     std::string coord_update_str;            ///< Strategy name for coordinate update rule.
     size_t num_coordinates;                  ///< Number of coordinates to descend per iteration.
+    int num_working_states = 1;             ///< Active columns of X and Z.
     int coord_pick_threads;                  ///< Selection threads (0 uses the OpenMP maximum).
 
     std::vector<Orbital> ref_det_occ;        ///< Orbital occupation of reference determinant (e.g. Hartree–Fock).
@@ -101,9 +105,6 @@ public:
 
     size_t max_wavefunction_size;            ///< Maximum allowed size of wavefunction storage
     NumericalType max_load_factor;           ///< Load factor for internal wavefunction storage (< 1).
-
-    NumericalType stopping_dx_damping_factor;  ///< Damping factor to control convergence rate of dx accumulation.
-    NumericalType stopping_dx_threshold;       ///< Threshold for convergence of accumulated coordinate updates.
 
     // Results
     det_type energy_correction_hf;
@@ -128,9 +129,14 @@ public:
     std::vector<EnergyCorrectionResult> energy_correction_history;
     double energy_correction_seconds = 0.0;
     size_t energy_correction_evaluations = 0;
-    bool converged = false;
+    struct InitialGuess {
+        std::vector<det_type> determinants;
+    };
+    using ShiftPolicy = cdfci_solver::EnergyShiftPolicy;
+    ShiftPolicy shift_policy = ShiftPolicy::positive_only;
+    double initialization_seconds = 0;
 
-    static std::unique_ptr<Solver<H, W>> init(Option &option);
+    static std::unique_ptr<Solver<H, W>> init(Option &option, int num_target_states);
 
     Solver() {}
     virtual ~Solver() {}
@@ -150,14 +156,13 @@ public:
         z_threshold_search         = opt["z_threshold_search"];
         max_wavefunction_size      = opt["max_wavefunction_size"];
         max_load_factor            = opt["max_load_factor"];
-        stopping_dx_damping_factor = opt["stopping_dx_damping_factor"];
-        stopping_dx_threshold      = opt["stopping_dx_threshold"];
+        configure_convergence(opt);
         verbose                    = opt["verbose"];
         const auto &pe = opt.at("energy_correction");
         energy_correction_enabled = pe.at("external").template get<bool>();
         energy_correction_olsen = pe.value("internal", false);
         energy_correction_store_history = pe.at("store_history").template get<bool>();
-        if (energy_correction_active() && (W::NSTATES_val != 1 || !W::cache_hii))
+        if (energy_correction_active() && (W::STATE_CAPACITY != 1 || !W::cache_hii))
             throw std::invalid_argument("energy_correction requires single-state CDFCI with cached H_ii");
     }
 
@@ -169,7 +174,7 @@ public:
     void record_energy_correction(const H &h, W &wf, size_t iteration,
                                   double initialization_seconds = 0.0)
     {
-        if constexpr (W::NSTATES_val == 1 && W::cache_hii) {
+        if constexpr (W::STATE_CAPACITY == 1 && W::cache_hii) {
             const auto start = std::chrono::steady_clock::now();
             auto pe = compute_energy_correction(wf, energy_correction_hf, energy_correction_olsen);
             pe.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() +
@@ -236,18 +241,6 @@ public:
             throw std::invalid_argument("solver.z_threshold (" +
                                         std::to_string(z_threshold) +
                                         ") should be nonnegative.");
-        }
-        if (stopping_dx_threshold < 0)
-        {
-            throw std::invalid_argument("solver.stopping_dx_threshold (" +
-                                        std::to_string(stopping_dx_threshold) +
-                                        ") should be nonnegative.");
-        }
-        if (stopping_dx_damping_factor < 0 || stopping_dx_damping_factor > 1)
-        {
-            throw std::invalid_argument("solver.stopping_dx_damping_factor (" +
-                                        std::to_string(stopping_dx_damping_factor) +
-                                        ") should be between 0 and 1.");
         }
         if (max_load_factor <= 0 || max_load_factor >= 1)
         {
@@ -317,13 +310,21 @@ public:
                              size_t H_i_size,
                              double time) = 0;
 
-    virtual void initialize(H &h, W &vec_xz, wff_type &sub_xz) = 0;
+    virtual void initialize(H &h, W &vec_xz, wff_type &sub_xz,
+                    const typename Solver<H, W>::InitialGuess &guess = {}) = 0;
 
-    virtual NumericalType get_default_dx_accumulated() const = 0;
+    virtual std::vector<double> ritz_residuals(W &wf) const = 0;
 
-    virtual bool check_convergence(const W &vec_xz,
-                                   NumericalType &dx_accumulated,
-                                   const wff_type &det_picked) = 0;
+    bool check_convergence(W &wf, NumericalType &dx, const wff_type &picked, size_t iteration)
+    {
+        double squared_norm = 0;
+        for (const auto &entry : picked) {
+            const auto norm = vecmath::two_norm(vecmath::slice_first_half(entry.second));
+            squared_norm += norm * norm;
+        }
+        update_dx(squared_norm, wf.get_scale(), dx);
+        return check_residuals(iteration, num_iter, [&] { return ritz_residuals(wf); });
+    }
 
     virtual void output_final(const W &vec_xz,
                               size_t iterations) = 0;
@@ -334,7 +335,8 @@ public:
               CoordinatePick<W>      &coord_pick,
               CoordinateUpdate<H, W> &coord_update,
               W                      &vec_xz,
-              NumericalType           z_threshold_)
+              NumericalType           z_threshold_,
+              const InitialGuess     &guess = {})
     {
         size_t    iterations = 0;
         data_type energy;
@@ -358,12 +360,13 @@ public:
 
         // Initialize sub_xz
         wff_type sub_xz;
-        NumericalType dx_accumulated = get_default_dx_accumulated();
+        NumericalType dx_accumulated = 1.0;
         converged = false;
-        if (vec_xz.size() == 0)
-        {
-            initialize(h, vec_xz, sub_xz);
-        }
+        state_residuals.clear();
+        const bool fresh = vec_xz.size() == 0;
+        const auto before = std::chrono::steady_clock::now();
+        if (fresh)
+            initialize(h, vec_xz, sub_xz, guess);
         else {
             // Copy everything in vec_xz to sub_xz
             auto move_wff_functor = [&](const auto& val) {
@@ -383,14 +386,19 @@ public:
             if constexpr (W::cache_hii) curr_var_energy = sub_xz.begin()->second[2];
             else curr_var_energy = h.get_diagonal(sub_xz.begin()->first);
         }
-        if (curr_var_energy > 0) {
-            std::cout << "Warning: The initial variational energy is positive: "
-                      << std::scientific << std::setprecision(6)
-                      << curr_var_energy << std::endl;
-            std::cout << "Doing a shift to the Hamiltonian (invisible to user)."
-                      << std::endl;
+        NumericalType highest = curr_var_energy;
+        if constexpr (W::STATE_CAPACITY > 1)
+            highest = vec_xz.get_variational_energy()[vec_xz.num_working_states - 1];
+        // For a CI start, the lowest candidate diagonal bounds the Ritz
+        // energy from above. Shift before diagonalization, even for positive H.
+        const bool ci_start = W::STATE_CAPACITY == 1 && fresh && sub_xz.size() > 1;
+        const auto policy = ci_start ? ShiftPolicy::center_highest_ritz : shift_policy;
+        const auto additional_shift = cdfci_solver::additional_shift(policy, curr_var_energy, highest);
+        if (additional_shift != 0) {
+            if (policy == ShiftPolicy::positive_only)
+                std::cout << "Warning: shifting positive initial variational energy "
+                          << std::scientific << std::setprecision(6) << curr_var_energy << std::endl;
             shifted = true;
-            const NumericalType additional_shift = curr_var_energy + 1.0;
             shift_value += additional_shift;
             h.apply_shift(shift_value);
             vec_xz.apply_energy_shift(additional_shift);
@@ -400,6 +408,24 @@ public:
                 if constexpr (W::cache_hii) entry.second[2] -= additional_shift;
             }
         }
+
+        // With x = 0, CoordinateUpdateEig reduces to CI diagonalization
+        // over the selected determinants and initializes x = sqrt(-lambda_min) * v_min.
+        if constexpr (W::STATE_CAPACITY == 1) {
+            if (ci_start) {
+                wff_type initial = std::move(sub_xz);
+                CoordinateUpdateEig<H, W> ci;
+                vec_xz.set_scale(ci(h, vec_xz, initial));
+                vec_xz.update_coordinate(initial, h, sub_xz, z_threshold_);
+                vec_xz.compute_variational_energy();
+                hamiltonian_columns += initial.size();
+                if (verbose > 0)
+                    std::cout << "Initial CI energy: " << std::setprecision(14)
+                              << vec_xz.get_variational_energy() + shift_value << std::endl;
+            }
+        }
+        initialization_seconds = fresh ? std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - before).count() : 0.0;
 
         double energy_correction_initialization_seconds = 0.0;
         bool energy_correction_initialization_pending = false;
@@ -432,6 +458,11 @@ public:
 
         output_header();
 
+#ifdef _OPENMP
+        const int pick_threads = coord_pick_threads == 0 ? omp_get_max_threads() : coord_pick_threads;
+#else
+        const int pick_threads = 1;
+#endif
         size_t visits = 0;
         while (!early_stop && iterations < num_iter)
         {
@@ -444,14 +475,6 @@ public:
                 // Coordinate Pick
                 // det_picked : wff<{det, {x, z}}>
                 wff_type det_picked;
-                int pick_threads = coord_pick_threads;
-#ifdef _OPENMP
-                if (pick_threads == 0)
-                    pick_threads = omp_get_max_threads();
-#else
-                if (pick_threads == 0)
-                    pick_threads = 1;
-#endif
                 timer.measure("Coordinate Pick", [&]()
                               { det_picked = coord_pick(vec_xz, sub_xz, num_coordinates,
                                                         pick_threads); });
@@ -475,8 +498,7 @@ public:
                               { vec_xz.compute_variational_energy(); });
 
                 // Update the stopping criterion
-                early_stop = check_convergence(vec_xz, dx_accumulated, det_picked);
-                if (early_stop) converged = true;
+                early_stop = check_convergence(vec_xz, dx_accumulated, det_picked, iterations);
                 if (energy_correction_active() &&
                     (iterations % report_interval == 0 || early_stop || iterations == num_iter))
                     record_current_energy_correction(iterations);
@@ -530,13 +552,14 @@ public:
     int solve(H                &h,
               CoordinatePick<W>      &coord_pick,
               CoordinateUpdate<H, W> &coord_update,
-              W                      &vec_xz)
+              W                      &vec_xz,
+              const InitialGuess     &guess = {})
     {
         // Loop to search z_threshold
         while (true)
         {
             auto ierr = solve(h, coord_pick, coord_update, vec_xz,
-                              z_threshold);
+                              z_threshold, guess);
             if (z_threshold_search && (ierr == -1))
             {
                 z_threshold *= 2;
@@ -565,13 +588,16 @@ public:
         return 0;
     }
 
-    int solve(H &h, W &vec_xz, int num_states = 1)
+    int solve(H &h, W &vec_xz, const InitialGuess &guess = {})
     {
         auto coord_pick   = CoordinatePick<W>::init(coord_pick_str);
         auto coord_update = CoordinateUpdate<H, W>::init(coord_update_str);
 
+        if (!guess.determinants.empty() && (guess.determinants.size() < size_t(num_working_states) ||
+            vec_xz.size() != 0 || opt["load_configuration"].template get<bool>()))
+            throw std::invalid_argument("InitialGuess requires an empty wavefunction and at least one determinant per state.");
         vec_xz.reserve_capacity(max_wavefunction_size, max_load_factor);
-        vec_xz.num_states = num_states;
+        vec_xz.num_working_states = num_working_states;
         if (opt["load_configuration"]) {
             const int load_status =
                 vec_xz.load_wavefunction(opt["load_configuration_location"]);
@@ -580,7 +606,7 @@ public:
             }
             vec_xz.apply_energy_shift(h.get_shift());
         }
-        int result = solve(h, *coord_pick, *coord_update, vec_xz);
+        int result = solve(h, *coord_pick, *coord_update, vec_xz, guess);
         if (opt["save_configuration"]) {
             const int save_status =
                 vec_xz.dump_wavefunction(opt["save_configuration_location"], h.get_shift());
@@ -589,10 +615,10 @@ public:
         return result;
     }
 
-    int solve(H &h, int num_states = 1)
+    int solve(H &h)
     {
         W vec_xz;
-        return solve(h, vec_xz, num_states);
+        return solve(h, vec_xz);
     }
 };
 
@@ -611,9 +637,11 @@ public:
     /* Constructors */
     CDFCISolver() { }
 
-    CDFCISolver(Option &option)
+    CDFCISolver(Option &option, bool all_sectors = false)
     {
         opt.merge_patch(option);
+        opt["initialization"] = optutil::initialization(opt, all_sectors);
+        opt["num_initial_determinants"] = optutil::initial_determinants(opt);
         if (opt["num_coordinates"] == 1)
             opt.merge_patch({{"coordinate_pick", "gcd_grad"},
                              {"coordinate_update", "ls"}});
@@ -638,35 +666,45 @@ public:
         return;
     }
 
-    NumericalType get_default_dx_accumulated() const { return 1.0; }
-
-    void initialize(H &h, W &vec_xz, wff_type &sub_xz)
+    void initialize(H &h, W &vec_xz, wff_type &sub_xz,
+                    const typename Solver<H, W>::InitialGuess &guess = {})
     {
-        // Get reference determinant
-        det_type hf = get_ref_det(h);
-        NumericalType reference_diagonal = 0;
-        if constexpr (W::cache_hii) reference_diagonal = h.get_diagonal(hf);
+        const auto mode = opt.at("initialization").template get<std::string>();
+        auto seeds = guess.determinants;
+        if (seeds.empty())
+        {
+            const auto ref = get_ref_det(h);
+            if (mode == "HF") seeds.push_back(ref);
+            else seeds = symmetry::reference_sector_seeds(h, ref,
+                opt.at("num_initial_determinants").template get<int>(), mode == "CIS");
+        }
+        if (seeds.size() > this->max_wavefunction_size)
+            throw std::invalid_argument("Initial determinant count exceeds max_wavefunction_size.");
+        auto &first = seeds.front();
 
         // Print information
         if (this->verbose > 0)
         {
             std::cout << "CDFCI calculation" << std::endl;
             std::cout << "-----------------" << std::endl;
+            std::cout << "Initialization: " << mode
+                      << ", determinants: " << seeds.size() << std::endl;
             std::cout << "Reference determinant occupied spin-orbitals:" << std::endl;
-            for (auto &orb : hf.get_occupied_orbitals())
+            for (auto &orb : first.get_occupied_orbitals())
             {
                 std::cout << orb << "  ";
             }
             std::cout << std::endl;
             std::cout << "Reference energy: " << std::fixed << std::setprecision(10)
-                    << (W::cache_hii ? reference_diagonal : h.get_diagonal(hf)) << std::endl
-                    << std::endl;
+                    << h.get_diagonal(first) + h.get_shift() << std::endl << std::endl;
         }
 
-        // Initialize sub_xz
-        typename W::mapped_type reference{};
-        if constexpr (W::cache_hii) reference[2] = reference_diagonal;
-        sub_xz.push_back(hf, reference);
+        for (auto &det : seeds)
+        {
+            typename W::mapped_type row{};
+            if constexpr (W::cache_hii) row[2] = h.get_diagonal(det);
+            sub_xz.push_back(det, row);
+        }
     }
 
     det_type get_ref_det(H &h) const
@@ -705,20 +743,13 @@ public:
         return hf;
     }
 
-    bool check_convergence(const W &vec_xz, NumericalType &dx_accumulated,
-                           const wff_type &det_picked)
+    std::vector<double> ritz_residuals(W &wf) const override
     {
-        // Hard Stop
-
-        NumericalType dx_norm = 0.0;
-        for (const auto &val : det_picked)
-        {
-            auto dx = vecmath::two_norm(vecmath::slice_first_half(val.second));
-            dx_norm += dx * dx;
-        }
-        return cdfci_solver::update_convergence(
-            dx_norm, vec_xz.get_scale(), this->stopping_dx_damping_factor,
-            this->stopping_dx_threshold, dx_accumulated);
+        // Use the same energy origin as stored Z. The scale cancels.
+        const double energy = vecmath::index(wf.get_variational_energy(), 0);
+        const double xx = vecmath::index(wf.get_xx_double(), 0);
+        const double squared = cdfci_solver::local_residual_squared(wf, energy);
+        return {cdfci_solver::normalized_residual(squared, xx)};
     }
 
     void output_line(size_t iteration,
@@ -777,6 +808,8 @@ public:
         if (this->shifted) {
             this->ground_state_energy += this->shift_value;
         }
+        if (this->verbose == 0) return;
+        this->write_residuals(std::cout);
         cdfci_solver::write_final(
             std::cout, this->ground_state_energy, this->iterations);
     }
@@ -797,7 +830,8 @@ public:
         result.energy_correction_history = this->energy_correction_history;
         result.energy_correction_seconds = this->energy_correction_seconds;
         result.energy_correction_evaluations = this->energy_correction_evaluations;
-        result.converged = this->converged;
+        result.state_energies = {result.energy};
+        this->store_convergence(result);
         return result;
     }
 };
@@ -813,19 +847,25 @@ public:
 
     using Solver<H, W>::opt;
 
-    int num_states;
+    using Solver<H, W>::num_working_states;
+
+    int num_target_states = 1;
     std::vector<NumericalType> state_energies;
 
     /* Constructors. CDFCI Constructor is called by default */
     XCDFCISolver() { }
 
-    XCDFCISolver(Option &option, int n_states)
+    XCDFCISolver(Option &option, int targets) : num_target_states(targets)
     {
         opt.merge_patch(option);
         opt.merge_patch({{"coordinate_pick", "gcd_grad"},
                          {"coordinate_update", "ls"}});
-        num_states = n_states;
+        num_working_states = optutil::working_states(opt, num_target_states, W::STATE_CAPACITY);
+        opt["num_working_states"] = num_working_states;
         this->init_Solver();
+        this->validate_option();
+        if (num_working_states > num_target_states)
+            this->shift_policy = cdfci_solver::EnergyShiftPolicy::center_highest_ritz;
     }
 
     virtual ~XCDFCISolver() {}
@@ -836,16 +876,62 @@ public:
             return;
 
         this->Solver<H, W>::print_solver_header();
-        Option opt_ = {{"num_states", num_states}, {"xcdfci", ""}};
+        Option opt_ = {{"num_states", num_target_states}, {"xcdfci", ""}};
         opt_["xcdfci"] = this->opt;
         std::cout << opt_.dump(4) << std::endl << std::endl;
         return;
     }
 
-    void initialize(H &h, W &vec_xz, wff_type &sub_xz)
+    // initialize when wf is empty.
+    // guess is provided by user, otherwise call get_ref_det_vec.
+    void initialize(H &h, W &vec_xz, wff_type &sub_xz,
+                    const typename Solver<H, W>::InitialGuess &guess = {})
     {
-        // Get initial determinant vector
-        auto ref_det_vec = get_ref_det_vec(h, num_states);
+        const int cols = num_working_states;
+        auto ref_det_vec = guess.determinants.empty()
+            ? get_ref_det_vec(h, cols, true)
+            : guess.determinants;
+        const int rows = static_cast<int>(ref_det_vec.size());
+        assert(vec_xz.num_working_states == cols);
+        if (rows < cols)
+            throw std::invalid_argument("XCDFCI needs at least one initial determinant per working state.");
+
+        // A diagonal-energy tie can split a shell into spin-flipped copies
+        // of just one occupation. Prefer distinct spatial occupations first.
+        Eigen::MatrixXd coefficients = Eigen::MatrixXd::Identity(rows, cols);
+        // If there are more rows than columns, mix in the tied determinants
+        if (rows > cols)
+        {
+            int first = cols - 1;
+            const double cutoff = h.get_diagonal(ref_det_vec[first]);
+            while (first > 0 && std::abs(h.get_diagonal(ref_det_vec[first-1]) - cutoff) <= 1e-12)
+                --first;
+            std::vector<std::vector<int>> occupations;
+            int next = first;
+            // heuristic: prioritize dets with distinct spatial occupations
+            for (int i = first; i < rows; ++i)
+            {
+                auto occ = ref_det_vec[i].get_occupied_orbitals();
+                for (auto &p : occ) p /= 2;
+                if (std::find(occupations.begin(), occupations.end(), occ) != occupations.end()) continue;
+                occupations.push_back(std::move(occ));
+                std::swap(ref_det_vec[next++], ref_det_vec[i]);
+            }
+            // mix in the other tied determinants with rotations
+            std::mt19937 rng(42);
+            for (int i = cols; i < rows; ++i)
+                for (int j = first; j < cols; ++j)
+                {
+                    const double s = 1e-3 * (2. * rng() / rng.max() - 1.);
+                    const double c = std::sqrt(1. - s*s);
+                    for (int k = first; k < cols; ++k)
+                    {
+                        const double a = coefficients(j,k), b = coefficients(i,k);
+                        coefficients(j,k) = c*a - s*b;
+                        coefficients(i,k) = s*a + c*b;
+                    }
+                }
+        }
         if (this->verbose > 0)
         {
             // Print information
@@ -866,38 +952,78 @@ public:
 
         // Initialize sub_xz
         wff_type ref_det_wff;
-        for (auto it = 0; it < num_states; ++it)
+        for (int it = 0; it < rows; ++it)
         {
             mapped_type dx = {};
-            dx[it] = 1.0;
+            for (int j = 0; j < cols; ++j) dx[j] = coefficients(it, j);
             ref_det_wff.push_back(ref_det_vec[it], dx);
         }
 
         vec_xz.update_coordinate(ref_det_wff, h, sub_xz, this->z_threshold);
-        vec_xz.print_xx_xz();
+        vec_xz.compute_variational_energy();
+        if (this->verbose > 0) vec_xz.print_xx_xz();
     }
 
-    std::vector<det_type> get_ref_det_vec(H &h, const int num_states) const
+    std::vector<det_type> get_ref_det_vec(H &h, const int min_determinants, bool expand_shell = false) const
     {
-        // return num_states determinants with lowest diagonal energies
-        // among all determinants that are connected to ref_det.
+        // Include tied determinants beyond the minimum when expanding a shell.
         det_type hf = CDFCISolver<H, W>::get_ref_det(h);
+        if (min_determinants < 1 || min_determinants > W::STATE_CAPACITY)
+            throw std::invalid_argument("Invalid XCDFCI state count for this wavefunction.");
         auto column = h.get_column(hf);
+        if (column.size() < static_cast<size_t>(min_determinants))
+            throw std::invalid_argument("XCDFCI initialization requested " + std::to_string(min_determinants) +
+                                        " states but the reference column contains only " +
+                                        std::to_string(column.size()) + " determinants.");
         for (auto& entry: column)
         {
             auto& det = entry.first;
             entry.second = h.get_diagonal(det);
         }
-        std::sort (column.begin(), column.end(),
-                [](const std::pair<det_type, double> & a,
-                    const std::pair<det_type, double> & b) -> bool
-                    {
-                        return a.second < b.second;
-                    });
+        std::sort(column.begin(), column.end(), [](const auto &a, const auto &b) {
+            if (a.second != b.second) return a.second < b.second;
+            return a.first.repr < b.first.repr;
+        });
         std::vector<det_type> ref_vec;
-        for (int it = 0; it < num_states; ++it)
+        const size_t limit = std::min(column.size(), size_t(expand_shell ? 4 * min_determinants : min_determinants));
+        for (size_t it = 0; it < limit; ++it)
+        {
+            if (it >= size_t(min_determinants) && column[it].second - column[min_determinants - 1].second > 1e-12)
+                break;
             ref_vec.push_back(column[it].first);
+        }
         return ref_vec;
+    }
+
+    // Stored Z and the Ritz energies use the same shifted origin. U already
+    // normalizes the stored X, so no further scale factor is needed.
+    std::vector<double> ritz_residuals(W &wf) const override
+    {
+        assert(wf.num_working_states == num_working_states);
+        Eigen::MatrixXd u;
+        wf.compute_variational_energy(&u);
+        const auto energy = wf.get_variational_energy();
+        std::vector<double> norm2(num_target_states);
+        const int cols = wf.num_working_states;
+        auto project = [&](const double *row, int i) {
+            double sum = 0;
+            for (int j = 0; j < cols; ++j) sum += row[j] * u(j,i);
+            return sum;
+        };
+
+        // Include Z-only rows. If stored Z is compressed, these norms can
+        // underestimate the full-space residuals.
+        wf.loop([&](const auto &entry) {
+            const auto *x = entry.second.data();
+            const auto *z = x + W::STATE_CAPACITY;
+            for (int i = 0; i < num_target_states; ++i)
+            {
+                const double r = project(z, i) - energy[i] * project(x, i);
+                norm2[i] += r*r;
+            }
+        });
+        for (auto &v : norm2) v = std::sqrt(v);
+        return norm2;
     }
 
     void output_line(size_t iteration,
@@ -912,7 +1038,7 @@ public:
 
         std::cout << std::setw(13) << std::left << iteration;
         std::cout << std::setw(18) << std::right << std::fixed
-                  << std::setprecision(10) << vecmath::index(energy, 0);
+                  << std::setprecision(10) << vecmath::index(energy, 0) + this->shift_value;
         std::cout << std::setw(18) << std::scientific
                   << std::setprecision(4)  << dx;
         std::cout << std::setw(15) << x_size;
@@ -922,11 +1048,11 @@ public:
                   << std::setprecision(2) << time;
         std::cout << std::endl;
 
-        for (int i = 1; i < num_states; i++)
+        for (int i = 1; i < num_target_states; i++)
         {
             std::cout << std::setw(13) << std::left << " ";
             std::cout << std::setw(18) << std::right << std::fixed
-                      << std::setprecision(10) << vecmath::index(energy, i);
+                      << std::setprecision(10) << vecmath::index(energy, i) + this->shift_value;
             std::cout << std::endl;
         }
 
@@ -936,9 +1062,9 @@ public:
     {
         this->iterations = iterations;
         state_energies.clear();
-        for (int i = 0; i < num_states; ++i)
+        for (int i = 0; i < num_target_states; ++i)
         {
-            state_energies.push_back(vecmath::index(vec_xz.get_variational_energy(), i));
+            state_energies.push_back(vecmath::index(vec_xz.get_variational_energy(), i) + this->shift_value);
         }
 
         if (!state_energies.empty())
@@ -949,6 +1075,7 @@ public:
         if (this->verbose == 0)
             return;
 
+        std::cout << "XCDFCI targets: " << num_target_states << ", working: " << num_working_states << '\n';
         std::cout << "Final XCDFCI Energies:" << std::endl;
         for (int i = 0; i < static_cast<int>(state_energies.size()); ++i)
         {
@@ -956,25 +1083,20 @@ public:
                       << std::setw(30) << std::right << std::fixed
                       << std::setprecision(16) << state_energies[i] << std::endl;
         }
+        this->write_residuals(std::cout);
         std::cout << "Iterations: " << this->iterations << std::endl;
     }
 
     Result get_result() const
     {
-        Result result;
-        result.energy = this->ground_state_energy;
+        auto result = CDFCISolver<H, W>::get_result();
         result.state_energies = state_energies;
-        result.converged = this->converged;
-        result.iterations = this->iterations;
-        result.x_size_history = this->x_size_history;
-        result.z_size_history = this->z_size_history;
-        result.time_history = this->time_history;
         return result;
     }
 };
 
 template<typename H, typename W>
-std::unique_ptr<Solver<H,W>> Solver<H,W>::init(Option &option)
+std::unique_ptr<Solver<H,W>> Solver<H,W>::init(Option &option, int num_target_states)
 {
     if (!option.contains("type") || !option["type"].is_string()) {
         throw std::invalid_argument("Missing or invalid 'type' field in solver option.");
@@ -987,7 +1109,7 @@ std::unique_ptr<Solver<H,W>> Solver<H,W>::init(Option &option)
         if (!option.contains("cdfci") || !option["cdfci"].is_object()) {
             throw std::invalid_argument("Missing or invalid 'cdfci' configuration in solver option.");
         }
-        return std::make_unique<CDFCISolver<H, W>>(option["cdfci"]);
+        return std::make_unique<CDFCISolver<H, W>>(option["cdfci"], optutil::search_all_sectors(option));
     }
 
     if (type == "xcdfci")
@@ -995,7 +1117,10 @@ std::unique_ptr<Solver<H,W>> Solver<H,W>::init(Option &option)
         if (!option.contains("xcdfci") || !option["xcdfci"].is_object()) {
             throw std::invalid_argument("Missing or invalid 'xcdfci' configuration in solver option.");
         }
-        return std::make_unique<XCDFCISolver<H, W>>(option["xcdfci"], option["num_states"]);
+        if constexpr (W::STATE_CAPACITY > 1)
+            return std::make_unique<XCDFCISolver<H, W>>(option["xcdfci"], num_target_states);
+        else
+            throw std::invalid_argument("XCDFCI requires a multi-column wavefunction.");
     }
 
     throw std::invalid_argument("Invalid solver type: " + type);

@@ -6,7 +6,7 @@ endif()
 
 project(
     CDFCI
-    VERSION 1.2.2
+    VERSION 1.3.0
     DESCRIPTION "Coordinate Descent Full Configuration Interaction"
     LANGUAGES CXX
 )
@@ -175,7 +175,7 @@ if(CDFCI_BUILD_PYTHON)
 endif()
 
 if(BUILD_TESTING)
-    foreach(kind checkpoint energy_correction shifted_cache wavefunction_move coordinate_snapshots)
+    foreach(kind checkpoint energy_correction shifted_cache symmetry sector_solver wavefunction_move coordinate_updates)
         cdfci_add_executable(cdfci_${kind}_test test/test_${kind}.cpp)
         add_test(NAME cdfci.${kind} COMMAND cdfci_${kind}_test)
         set_tests_properties(cdfci.${kind} PROPERTIES

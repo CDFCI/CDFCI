@@ -3,7 +3,7 @@
 // exclude benchmark report handling (including JSON serialization and flush). Determinants up to
 // two 64-bit words are supported so larger orbital spaces are not accidentally
 // restricted to <= 32 spatial orbitals.
-#include "../include/solver.h"
+#include "../include/solver/solver.h"
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -102,12 +102,15 @@ int run_benchmark(int argc, char **argv)
     const size_t timing_repeats = argc >= 11 ? std::stoull(argv[10]) : 1;
     const size_t reference_iterations = argc >= 12 ? std::stoull(argv[11]) : 5 * iterations;
     const double reference_z_threshold = argc >= 13 ? std::stod(argv[12]) : z_threshold;
-    // Fixed-length trajectories are the default; opt in to early stopping.
-    const double stopping_dx_threshold = argc >= 14 ? std::stod(argv[13]) : 0.0;
-    if (!std::isfinite(stopping_dx_threshold) || stopping_dx_threshold < 0) {
-        std::cerr << "stopping_dx_threshold must be finite and nonnegative\n";
+    const double residual_threshold = argc >= 14 ? std::stod(argv[13]) : 0.0;
+    if (!std::isfinite(residual_threshold) || residual_threshold < 0) {
+        std::cerr << "residual_threshold must be finite and nonnegative\n";
         return 1;
     }
+    // Zero requests a fixed iteration count, not a zero residual tolerance.
+    const Option stopping = residual_threshold == 0
+        ? Option{{"stopping_dx_threshold", 0.0}}
+        : Option{{"residual_threshold", residual_threshold}, {"residual_check_interval", 1}};
     if (max_wavefunction_size == 0 || num_coordinates == 0 ||
         (!trajectory_only && timing_repeats == 0)) {
         std::cerr << "max_wavefunction_size, num_coordinates, and timing_repeats "
@@ -143,10 +146,11 @@ int run_benchmark(int argc, char **argv)
         if (!journal)
             throw std::runtime_error("Cannot write benchmark journal: " + journal_path);
     };
-    write_event({{"record_type", "metadata"}, {"schema_version", 2},
-                 {"benchmark_mode", mode}, {"fcidump", argv[1]},
-                 {"reference_energy", reference_available ? Option(reference) : Option(nullptr)},
-                 {"stopping_dx_threshold", stopping_dx_threshold}});
+    Option metadata = {{"record_type", "metadata"}, {"schema_version", 2},
+                       {"benchmark_mode", mode}, {"fcidump", argv[1]},
+                       {"reference_energy", reference_available ? Option(reference) : Option(nullptr)}};
+    metadata.update(stopping);
+    write_event(metadata);
 
     Option hopt = {{"type", "molecule"},
                    {"molecule", {{"fcidump_path", argv[1]},
@@ -155,9 +159,9 @@ int run_benchmark(int argc, char **argv)
     Det::constuct_masks();
     Option opt = {{"num_iterations", iterations}, {"report_interval", interval},
                   {"num_coordinates", num_coordinates}, {"z_threshold", z_threshold},
-                  {"stopping_dx_threshold", stopping_dx_threshold},
                   {"max_wavefunction_size", max_wavefunction_size},
                   {"verbose", live_reports ? 1 : 0}};
+    opt.update(stopping);
 
     std::ostringstream muted;
     ScopedCoutRedirect redirect(live_reports ? std::cout.rdbuf() : muted.rdbuf());
@@ -309,7 +313,7 @@ int run_benchmark(int argc, char **argv)
         baseline_trajectory.result.energy_history.size() !=
             trajectory.result.energy_history.size())
         throw std::runtime_error("Paired runs stopped at different iterations; "
-                                 "use stopping_dx_threshold=0 for aligned trajectories");
+                                 "use residual_threshold=0 for aligned trajectories");
     const Option trajectory_options = opt;
     Option runs = Option::array();
     if (!trajectory_only) {
@@ -378,7 +382,9 @@ int main(int argc, char **argv)
                "reference_energy|auto|none output.json [timed|trajectory-only|ip-only|olsen-only "
                "[z_threshold [max_wavefunction_size [num_coordinates "
                "[timing_repeats [reference_iterations [reference_z_threshold "
-               "[stopping_dx_threshold]]]]]]]]]\n";
+               "[residual_threshold]]]]]]]]]\n"
+               "residual_threshold: positive values in Ha are checked every iteration; "
+               "0 (default) runs the requested number of iterations.\n";
         return 1;
     }
     try {

@@ -301,7 +301,9 @@ flowchart LR
 | Wavefunction save/load | Supported | Unsupported |
 | RDM | Supported | Unsupported |
 
-`Result.converged` 仍使用原有停止准则。
+单态 `Result.converged` 使用变分能量和已存储的全部 X、Z 行计算归一化 Ritz 残差
+`||z - E x||₂ / ||x||₂`，包括只有 Z 非零的行。PT2 和 Olsen 修正不参与判定。
+压缩 Z 时残差可能偏低。`Result.state_residuals[0]` 与 Olsen 的内部残差含义不同。
 
 ## 7. Validation and Benchmark
 

@@ -19,11 +19,13 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <cassert>
 
 #include "option.h"
 #include "fcidump.h"
 #include "determinant.h"
+#include "symmetry/abelian.h"
 
 template <int N = 1>
 class Hamiltonian
@@ -41,6 +43,7 @@ public:
     int  nelec;
     int  ms2;
     bool uhf;
+    std::optional<symmetry::AbelianSymmetry> spatial_symmetry;
 
     double diagonal_shift = 0.0; // Energy shift for the Hamiltonian, positive (H_new = H - shift).
 
@@ -50,7 +53,7 @@ public:
     Hamiltonian() : norb{0}, nelec{0}, ms2{0}, uhf{false} {}
 
     // Defined outside
-    static std::unique_ptr<Hamiltonian<N>> init(Option option);
+    static std::unique_ptr<Hamiltonian<N>> init(Option option, bool enforce_symmetry = false);
     static int                             read_norb(Option option);
 
     virtual void print_header() const
@@ -167,6 +170,21 @@ private:
     std::unordered_map<Orbital, NumericalType> orbital_energy;
 
     int verbose = 2;
+    bool enforce_symmetry = false;
+
+    // Check only entries that survive the ordinary integral cutoff. The
+    // tolerance bounds each forbidden excitation coefficient, in Hartree.
+    bool keep_excitation(int i, int a, double magnitude, int j = 0, int b = 0)
+    {
+        if (!enforce_symmetry) return true;
+        const auto &sym = *this->spatial_symmetry;
+        if ((sym.orbital_irrep(i) ^ sym.orbital_irrep(a)) ==
+            (sym.orbital_irrep(j) ^ sym.orbital_irrep(b))) return true;
+        if (magnitude > 1e-12)
+            throw std::invalid_argument("Excitation violates spatial symmetry. Check ORBSYM and its convention.");
+        ++discarded_symmetry_entries;
+        return false;
+    }
 
 public:
     Option opt = {{"fcidump_path", "FCIDUMP"}, {"threshold", 1e-14}, {"verbose", 2}};
@@ -178,7 +196,9 @@ public:
 
     HamiltonianMolecule() { init_HamiltonianMolecule(); }
 
-    HamiltonianMolecule(Option option)
+    size_t discarded_symmetry_entries = 0;
+
+    HamiltonianMolecule(Option option, bool enforce = false) : enforce_symmetry(enforce)
     {
         opt.merge_patch(option);
         init_HamiltonianMolecule();
@@ -209,8 +229,23 @@ public:
 
         validate_option();
 
+        this->spatial_symmetry.reset();
+        if (optutil::symmetry_enabled(opt))
+        {
+            const auto &sym = opt.at("symmetry");
+            this->spatial_symmetry.emplace(sym.at("point_group").get<std::string>(),
+                                           sym.at("orbsym_convention").get<std::string>(),
+                                           fci.orbital_symmetries, norb);
+        }
+
+        if (enforce_symmetry && !this->spatial_symmetry)
+            throw std::invalid_argument("Symmetry checking requires molecular ORBSYM labels.");
+        discarded_symmetry_entries = 0;
         construct_double_excitation(fci, threshold_);
         construct_single_excitation(fci, threshold_);
+        if (discarded_symmetry_entries && verbose > 0)
+            std::cout << "Discarded symmetry-forbidden excitation entries: "
+                      << discarded_symmetry_entries << '\n';
         construct_diagonal(fci);
         orbital_energy = fci.orbital_energy;
     }
@@ -260,40 +295,20 @@ public:
             {
                 return; // <ii||ab> is always zero.
             }
-            const OrbitalPair ab{a, b};
-
-            // opposite string, simply <ij|g|ab>. Note a > b and a < b are both
-            // allowed. i % 2 = 0 if i is alpha. i % 2 = 1 if i is beta.
-            if ((i % 2) ^ (j % 2))
+            // Same-spin entries store the antisymmetrized coefficient once.
+            auto value = integral_ijab;
+            if (i % 2 == j % 2)
             {
-                if (fabs(integral_ijab) > threshold)
+                if (a < b) value -= fci.get_two_body_integral(i, j, b, a);
+                else
                 {
-                    double_excitation[index(i, j)].push_back({ab, integral_ijab});
+                    if (a == b || fci.has_two_body_integral(i, j, b, a)) return;
+                    std::swap(a, b);
+                    value = -value;
                 }
             }
-            // same string, <ij||ab> = <ij|g|ab> - <ij|g|ba>
-            // only store a < b
-            else if (a < b)
-            {
-                auto integral =
-                    integral_ijab -
-                    fci.get_two_body_integral(i, j, b, a);
-                std::pair<OrbitalPair, NumericalType> ab_int{ab, integral};
-                if (fabs(integral) > threshold)
-                {
-                    double_excitation[index(i, j)].push_back(ab_int);
-                }
-            }
-            else if ((b < a) && !fci.has_two_body_integral(i, j, b, a))
-            {
-                auto integral = -integral_ijab; // <ij|g|min(a,b) max(a,b)> = 0 but
-                                                // <ij|g|max(a,b) min(a,b)> != 0
-                std::pair<OrbitalPair, NumericalType> ab_int{{b, a}, integral};
-                if (fabs(integral) > threshold)
-                {
-                    double_excitation[index(i, j)].push_back(ab_int);
-                }
-            }
+            if (fabs(value) > threshold && keep_excitation(i, a, fabs(value), j, b))
+                double_excitation[index(i, j)].push_back({{a, b}, value});
         };
         if (shared_rhf_excitations)
         {
@@ -326,7 +341,7 @@ public:
     void construct_single_excitation(const Fcidump &fci, double threshold)
     {
         // Initialization
-        single_excitation.resize(norb);
+        single_excitation.assign(norb, {});
 
         // for (const auto& i_entry : fci.one_body_integral)
         for (auto i = 0; i < norb; ++i)
@@ -362,7 +377,7 @@ public:
                 }
 
                 // Store the excitation if large enough.
-                if (max_val > threshold)
+                if (max_val > threshold && keep_excitation(i, a, max_val))
                 {
                     single_excitation[i].push_back(entry);
                 }
@@ -1328,12 +1343,12 @@ int Hamiltonian<N>::read_norb(Option option)
 
 template <int N>
 std::unique_ptr<Hamiltonian<N>>
-Hamiltonian<N>::init(Option option)
+Hamiltonian<N>::init(Option option, bool enforce_symmetry)
 {
     std::string type = option["type"];
     if (type == "molecule")
     {
-        return std::make_unique<HamiltonianMolecule<N>>(option["molecule"]);
+        return std::make_unique<HamiltonianMolecule<N>>(option["molecule"], enforce_symmetry);
     }
     if (type == "hubbard_k")
     {

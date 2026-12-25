@@ -1,5 +1,5 @@
 #include "test.h"
-#include "../include/solver.h"
+#include "../include/solver/solver.h"
 #include <Eigen/Dense>
 #include <atomic>
 #include <filesystem>
@@ -19,7 +19,7 @@ struct TemporaryDirectory {
 };
 
 struct SparseIterate {
-    static constexpr int NSTATES_val = 1;
+    static constexpr int STATE_CAPACITY = 1;
     static constexpr bool cache_hii = true;
     using key_type = int;
     using key_equal = std::equal_to<int>;
@@ -373,7 +373,7 @@ TEST_CASE("coordinate batches screen stored zero rows in every state") {
                 W wf(64);
                 int zero = 2, external = 3;
                 typename W::data_type coefficient{};
-                if constexpr (W::NSTATES_val == 1) coefficient = 1;
+                if constexpr (W::STATE_CAPACITY == 1) coefficient = 1;
                 else coefficient[1] = 1;
                 wf.update_x(zero, {});
                 wf.local_add_z(external, coefficient);
@@ -815,7 +815,9 @@ TEST_CASE("H2O correction preserves the CDFCI trajectory and uses exact internal
         CHECK(result.energy_correction_history.front().valid);
     }
     opts["num_coordinates"] = 1;
-    opts["stopping_dx_threshold"] = 100.0;
+    opts.erase("stopping_dx_threshold");
+    opts["residual_check_interval"] = 1;
+    opts["residual_threshold"] = 100.0;
     opts["energy_correction"] = {{"external", true}, {"store_history", false}};
     CDFCISolver<Ham, Wf> early(opts);
     Wf early_wf;
@@ -831,6 +833,8 @@ TEST_CASE("H2O correction preserves the CDFCI trajectory and uses exact internal
     // trajectory: evaluation preserves all entries and internal z is exact.
     omp_set_num_threads(2);
     opts["num_coordinates"] = 4;
+    opts.erase("residual_check_interval");
+    opts.erase("residual_threshold");
     opts["stopping_dx_threshold"] = 0.0;
     CDFCISolver<Ham, Wf> parallel(opts);
     Wf parallel_wf;

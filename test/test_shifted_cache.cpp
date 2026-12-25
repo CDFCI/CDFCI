@@ -1,5 +1,5 @@
 #include "test.h"
-#include "../include/solver.h"
+#include "../include/solver/solver.h"
 
 namespace {
 using Det = Determinant<1>;

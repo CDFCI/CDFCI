@@ -35,8 +35,8 @@
 
 /* version */
 #define CDFCI_VERSION_MAJOR 1 // for incompatible API changes
-#define CDFCI_VERSION_MINOR 2 // for adding functionality in a backwards-compatible manner
-#define CDFCI_VERSION_PATCH 2 // for backwards-compatible bug fixes
+#define CDFCI_VERSION_MINOR 3 // for adding functionality in a backwards-compatible manner
+#define CDFCI_VERSION_PATCH 0 // for backwards-compatible bug fixes
 
 /* macros */
 
@@ -249,9 +249,45 @@ struct EnergyCorrectionResult {
 };
 
 // --------- Result struct ---------
+struct StateResult {
+    double energy;
+    int sector;
+    std::string irrep;
+    int local_index;
+    bool converged;
+    double residual = 0; // Stored Ritz residual in Ha.
+    double spin_squared = std::numeric_limits<double>::quiet_NaN();
+    double excitation_ev = 0;
+    int multiplicity = 0; // 2S+1, or zero if unavailable or mixed.
+    int cluster_id = 0;   // Positive only for observed energy ties.
+    int cluster_size = 1;
+    std::string assignment; // Empty if the ordinal or spin is ambiguous.
+};
+
+struct SectorResult {
+    int sector = 0;
+    std::string irrep;
+    std::vector<double> energies;
+    bool converged = false;
+    size_t iterations = 0, hamiltonian_columns = 0, x_size = 0, z_size = 0;
+    double initialization_seconds = 0, solve_seconds = 0;
+    int working_states = 0;
+    std::vector<double> residuals;
+    double residual_threshold = 0;
+    std::vector<double> spin_squared;
+    double spin_seconds = 0;
+};
+
 struct Result {
     NumericalType energy = 0.0;
     std::vector<NumericalType> state_energies;
+    std::vector<double> state_residuals;
+    std::vector<double> state_spin_squared;
+    double spin_seconds = 0;
+    double residual_threshold = 0;
+    std::vector<StateResult> states;
+    std::vector<SectorResult> sectors;
+    double sector_setup_seconds = 0;
     size_t iterations = 0;
     size_t report_interval = 0;
     std::vector<NumericalType> energy_history;

@@ -17,6 +17,7 @@
 #ifndef CDFCI_OPTION_H
 #define CDFCI_OPTION_H
 
+#include <algorithm>
 #include <iostream>
 #include <exception>
 #include <fstream>
@@ -51,6 +52,119 @@ void option_merge_patch(Option &option, Option &&default_option)
 
 namespace optutil
 {
+    inline bool spin_squared_enabled(const Option &opt, bool uhf = false)
+    {
+        if (!opt.contains("observables")) return false;
+        const auto &obs = opt.at("observables");
+        if (!obs.is_object() || (obs.contains("spin_squared") && !obs.at("spin_squared").is_boolean()))
+            throw std::invalid_argument("observables.spin_squared must be a boolean.");
+        if (!obs.value("spin_squared", false)) return false;
+        if (opt.at("solver").at("type") == "mpi_cdfci")
+            throw std::invalid_argument("observables.spin_squared is not supported by mpi_cdfci.");
+        if (uhf)
+            throw std::invalid_argument("observables.spin_squared requires common alpha and beta spatial orbitals.");
+        return true;
+    }
+
+    inline bool symmetry_enabled(const Option &opt)
+    {
+        if (!opt.contains("symmetry")) return false;
+        const auto &sym = opt.at("symmetry");
+        if (!sym.is_object() || !sym.contains("enabled") || !sym.at("enabled").is_boolean())
+            throw std::invalid_argument("symmetry.enabled must be a boolean.");
+        if (!sym.at("enabled").get<bool>()) return false;
+        for (const auto key : {"point_group", "orbsym_convention"})
+            if (!sym.contains(key) || !sym.at(key).is_string() || sym.at(key).get_ref<const std::string &>().empty())
+                throw std::invalid_argument("Missing or invalid symmetry."s + key);
+        return true;
+    }
+
+    inline std::string initialization(const Option &cfg, bool all_sectors)
+    {
+        const auto mode = cfg.value("initialization", Option(all_sectors ? "CISD" : "HF"));
+        if (mode != "HF" && mode != "CIS" && mode != "CISD")
+            throw std::invalid_argument("solver.cdfci.initialization must be HF, CIS or CISD.");
+        return mode.get<std::string>();
+    }
+
+    inline int initial_determinants(const Option &cfg)
+    {
+        const auto count = cfg.value("num_initial_determinants", Option(32));
+        if (!count.is_number_integer() || count < 1 || count > std::numeric_limits<int>::max())
+            throw std::invalid_argument("solver.cdfci.num_initial_determinants must be a positive integer.");
+        return count.get<int>();
+    }
+
+    inline int working_states(const Option &cfg, int num_target_states, int capacity)
+    {
+        if (!cfg.is_object()) throw std::invalid_argument("solver.xcdfci must be an object.");
+        const Option num_working_states = cfg.value("num_working_states", Option(num_target_states));
+        if (num_target_states < 1 || !num_working_states.is_number_integer() || num_working_states < num_target_states || num_working_states > capacity)
+            throw std::invalid_argument("solver.xcdfci.num_working_states must be an integer between num_states and "
+                                        + std::to_string(capacity));
+        return num_working_states.get<int>();
+    }
+
+    inline bool search_all_sectors(const Option &solver)
+    {
+        const auto type = solver.at("type").get<std::string>();
+        if (solver.contains("sector_allocation") ||
+            (solver.contains(type) && (solver.at(type).contains("sector_allocation") ||
+                                      solver.at(type).contains("symmetry_search"))))
+            throw std::invalid_argument("Use solver.symmetry_search = all_sectors at the solver level.");
+        const auto mode = solver.value("symmetry_search", "off");
+        if (mode == "off") return false;
+        if (mode != "all_sectors" || (type != "cdfci" && type != "xcdfci"))
+            throw std::invalid_argument("solver.symmetry_search supports off or all_sectors (CDFCI/XCDFCI only).");
+        if (solver.contains(type))
+        {
+            const auto &settings = solver.at(type);
+            if (settings.value("load_configuration", false) || settings.value("save_configuration", false))
+                throw std::invalid_argument("Single-file checkpoints are incompatible with all_sectors.");
+        }
+        return true;
+    }
+
+    // XCDFCI selects physical roots without the extra working columns.
+    inline std::vector<int> rdm_states(const Option &opt, int targets, bool all_sectors)
+    {
+        if (!opt.contains("rdm")) return {};
+        if (all_sectors)
+            throw std::invalid_argument("XCDFCI RDM is not supported with symmetry_search = all_sectors.");
+        const auto &rdm = opt.at("rdm");
+        if (!rdm.is_object())
+            throw std::invalid_argument("rdm must be an object.");
+        for (auto key : {"compute_1RDM", "compute_2RDM", "spin_seperate"})
+            if (rdm.contains(key) && !rdm.at(key).is_boolean())
+                throw std::invalid_argument("rdm."s + key + " must be a boolean.");
+        const auto method = rdm.value("method_2RDM", Option("auto"));
+        if (method != "auto" && method != "linear" && method != "square" && method != "two_hole")
+            throw std::invalid_argument("rdm.method_2RDM must be auto, linear, square or two_hole.");
+        if (!rdm.contains("dump_path") || !rdm.at("dump_path").is_string() ||
+            rdm.at("dump_path").get_ref<const std::string &>().empty())
+            throw std::invalid_argument("XCDFCI requires a nonempty rdm.dump_path for RDM output.");
+
+        if (!rdm.contains("states")) return {0};
+        const auto &states = rdm.at("states");
+        std::vector<int> roots;
+        if (states == "all")
+        {
+            for (int i = 0; i < targets; ++i) roots.push_back(i);
+            return roots;
+        }
+        if (!states.is_array() || states.empty())
+            throw std::invalid_argument("rdm.states must be a nonempty array of target indices or 'all'.");
+        for (const auto &state : states)
+        {
+            if (!state.is_number_integer() || state < 0 || state >= targets)
+                throw std::invalid_argument("rdm.states indices must be integers in [0, num_states).");
+            const int i = state.get<int>();
+            if (std::find(roots.begin(), roots.end(), i) != roots.end())
+                throw std::invalid_argument("Duplicate index in rdm.states.");
+            roots.push_back(i);
+        }
+        return roots;
+    }
 
     // Old inputs may explicitly specify the previous default. Never silently
     // reinterpret a request to reconstruct a compressed checkpoint.

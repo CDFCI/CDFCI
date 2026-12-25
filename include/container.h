@@ -27,6 +27,23 @@
 #include <unordered_map>
 #include <optional>
 
+namespace container_detail
+{
+// Keep the table (and the cuckoo lock) alive for the entire traversal.
+template<class Table, class Func, class Project>
+void loop_with_lookup(const Table &table, Func &f, Project project)
+{
+    const typename Table::mapped_type zero{};
+    const auto end = table.end();
+    const auto lookup = [&](const auto &key) {
+        const auto it = table.find(key);
+        return project(it == end ? zero : it->second);
+    };
+    for (const auto &entry : table)
+        f(entry, lookup);
+}
+}
+
 /* Single thread hash table */
 
 // wrapper of robin_hood::unordered_flat_map, single thread, fast
@@ -91,6 +108,11 @@ public:
     void loop(Func&& f) const {
         for (const auto& elem : data_)
             f(elem);
+    }
+
+    template <typename Func, typename Project>
+    void loop(Func&& f, Project project) const {
+        container_detail::loop_with_lookup(data_, f, project);
     }
 
     template <typename Func>
@@ -297,6 +319,11 @@ public:
         for (const auto& elem : locked_table)
             f(elem);
         locked_table.unlock();
+    }
+
+    template <typename Func, typename Project>
+    void loop(Func&& f, Project project) const {
+        container_detail::loop_with_lookup(data_.lock_table(), f, project);
     }
 
     // Determinants are divided into chunks, and each chunk is summed in

@@ -1,5 +1,5 @@
 #include "test.h"
-#include "../include/solver.h"
+#include "../include/solver/solver.h"
 #include <filesystem>
 #include <random>
 
@@ -64,7 +64,7 @@ void check_load_and_converge(Ham &ham, const Original &original,
     compare_wavefunctions(original, restored);
     auto opt = options(correction);
     opt["num_iterations"] = 10000;
-    opt["stopping_dx_threshold"] = 1e-10;
+    opt.erase("stopping_dx_threshold");
     opt["load_configuration"] = true;
     opt["load_configuration_location"] = checkpoint;
     // Start with fresh state so the solver exercises its public load entry.
@@ -185,7 +185,7 @@ void check_shifted_checkpoint()
         fresh_ham.apply_shift(initial_shift);
         auto resume_opt = options(Restored::cache_hii);
         resume_opt["num_iterations"] = 10000;
-        resume_opt["stopping_dx_threshold"] = 1e-10;
+        resume_opt.erase("stopping_dx_threshold");
         resume_opt["load_configuration"] = true;
         resume_opt["load_configuration_location"] = checkpoint;
         CDFCISolver<Ham, Restored> resumed_solver(resume_opt);
@@ -278,7 +278,7 @@ TEST_CASE("multistate checkpoint shifts transform all b columns and dot products
     const auto checkpoint = (temp.path / "multistate.bin").string();
     using Multi = WaveFunction<Table<4>, 2>;
     Multi original(16), saved;
-    original.num_states = saved.num_states = 2;
+    original.num_working_states = saved.num_working_states = 2;
     Det first, second;
     first.set_orbital(0);
     second.set_orbital(1);

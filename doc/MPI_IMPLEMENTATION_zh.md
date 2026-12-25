@@ -38,8 +38,8 @@ flowchart TD
 
 相关代码：
 
-- `include/mpi_utils.h`: `owner()`
-- `include/mpi_solver.h`: `MPICDFCISolver::solve()`
+- `include/mpi/runtime.h`: `owner()`
+- `include/mpi/cdfci.h`: `MPICDFCISolver::solve()`
 
 ## 2. MPI Iteration
 
@@ -197,7 +197,7 @@ flowchart TD
 
 ## 4. Column Enumeration and Hash Updates
 
-`include/mpi_hash_batch.h` 将底层实现划分为三个模块。
+`include/mpi/hash_batch.h` 将底层实现划分为三个模块。
 
 ```mermaid
 flowchart TD
@@ -353,11 +353,11 @@ flowchart TD
 
 修改坐标选择或 H_II 构建时，应优先使用：
 
-`include/coordinate_strategy.h`
+`include/solver/coordinate_strategy.h`
 
 ## 7. Current Limitations
 
-此版本仅支持基态计算，即 `NSTATES == 1`。
+此版本仅支持基态计算，即 `W::STATE_CAPACITY == 1`。
 
 | Feature | MPI support |
 | --- | --- |
