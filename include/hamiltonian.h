@@ -233,8 +233,8 @@ public:
         if (optutil::symmetry_enabled(opt))
         {
             const auto &sym = opt.at("symmetry");
-            this->spatial_symmetry.emplace(sym.at("point_group").get<std::string>(),
-                                           sym.at("orbsym_convention").get<std::string>(),
+            this->spatial_symmetry.emplace(sym.at("point_group").template get<std::string>(),
+                                           sym.at("orbsym_convention").template get<std::string>(),
                                            fci.orbital_symmetries, norb);
         }
 

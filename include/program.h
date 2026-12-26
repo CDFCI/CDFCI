@@ -465,7 +465,7 @@ public:
     const int num_target_states;
 
     explicit XCDFCIProgram(Option option)
-        : opt(std::move(option)), num_target_states(opt.at("num_states").get<int>())
+        : opt(std::move(option)), num_target_states(opt.at("num_states").template get<int>())
     {
         if (opt.contains("perturbation"))
             throw std::invalid_argument("Top-level perturbation (Hc reconstruction) has been removed.");
