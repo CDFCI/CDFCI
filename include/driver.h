@@ -66,9 +66,13 @@ public:
         {"verbose", 2},
         {"max_memory", 0.5},
         {"max_load_factor", 0.79}};
-    int           verbose;
-    NumericalType max_memory;
-    NumericalType max_load_factor;
+    // Keep the scalar mirrors of the default JSON options initialized even
+    // when callers construct a driver and validate it before read_input().
+    // Unit tests and library users commonly do this; leaving these members
+    // indeterminate makes validation depend on stack contents.
+    int           verbose = 2;
+    NumericalType max_memory = 0.5;
+    NumericalType max_load_factor = 0.79;
 
     const int bytes_per_size_t = sizeof(CDFCIProgram<1>::det_type);
     const int bits_per_size_t  = bytes_per_size_t * CHAR_BIT;
